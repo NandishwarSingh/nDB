@@ -7,22 +7,31 @@
 #include "util.h"
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 // --- Arena Allocator Implementation ---
+
+static ArenaBlock* arena_block_create(size_t size, ArenaBlock* next) {
+    ArenaBlock* block = (ArenaBlock*)malloc(sizeof(ArenaBlock) + size);
+    if (!block) return NULL;
+    
+    block->next = next;
+    block->size = size;
+    block->offset = 0;
+    return block;
+}
 
 Arena* arena_create(size_t size) {
     Arena* arena = (Arena*)malloc(sizeof(Arena));
     if (!arena) return NULL;
     
-    arena->buffer = (char*)malloc(size);
-    if (!arena->buffer) {
+    arena->blocks = arena_block_create(size, NULL);
+    if (!arena->blocks) {
         free(arena);
         return NULL;
     }
     
-    arena->size = size;
-    arena->offset = 0;
+    arena->block_size = size;
+    arena->used = 0;
     return arena;
 }
 
@@ -30,44 +39,56 @@ void* arena_alloc(Arena* arena, size_t size) {
     if (!arena) return NULL;
     
     // Align to 8 bytes for better performance
-    size = (size + 7) & ~7;
+    size = (size + 7) & ~(size_t)7;
     
-    if (arena->offset + size > arena->size) {
-        return NULL; // Out of memory
+    ArenaBlock* block = arena->blocks;
+    if (size > block->size - block->offset) {
+        block = arena_block_create(size > arena->block_size ? size : arena->block_size, block);
+        if (!block) return NULL; // Out of memory
+        arena->blocks = block;
     }
     
-    void* ptr = arena->buffer + arena->offset;
-    arena->offset += size;
+    void* ptr = block->data + block->offset;
+    block->offset += size;
+    arena->used += size;
     return ptr;
 }
 
 void arena_reset(Arena* arena) {
-    if (arena) {
-        arena->offset = 0;
+    if (!arena) return;
+    
+    // Keep the first block, which is last in the chain
+    while (arena->blocks->next) {
+        ArenaBlock* next = arena->blocks->next;
+        free(arena->blocks);
+        arena->blocks = next;
     }
+    arena->blocks->offset = 0;
+    arena->used = 0;
 }
 
 void arena_destroy(Arena* arena) {
-    if (arena) {
-        free(arena->buffer);
-        free(arena);
+    if (!arena) return;
+    
+    ArenaBlock* block = arena->blocks;
+    while (block) {
+        ArenaBlock* next = block->next;
+        free(block);
+        block = next;
     }
+    free(arena);
 }
 
 // --- Skip List Implementation ---
 
-// Random level generator for skip list
-static int random_level(void) {
-    static int seeded = 0;
-    if (!seeded) {
-        srand((unsigned int)time(NULL));
-        seeded = 1;
-    }
-    
+// Random level generator for skip list (xorshift32)
+static int random_level(MemTable* mt) {
     int level = 1;
-    while ((rand() & 0xFFFF) < (0xFFFF * SKIP_LIST_P) && level < MAX_SKIP_LEVEL) {
-        level++;
-    }
+    do {
+        mt->level_seed ^= mt->level_seed << 13;
+        mt->level_seed ^= mt->level_seed >> 17;
+        mt->level_seed ^= mt->level_seed << 5;
+    } while ((mt->level_seed & 0xFFFF) < (0xFFFF * SKIP_LIST_P) && ++level < MAX_SKIP_LEVEL);
     return level;
 }
 
@@ -103,8 +124,8 @@ static SkipNode* create_node(Arena* arena, int level,
     node->key[key_len] = '\0';
     node->key_len = (uint32_t)key_len;
     
-    // Allocate and copy value if not tombstone
-    if (value && value_len > 0) {
+    // Allocate and copy value. No value at all marks a tombstone; an empty one is a value.
+    if (value) {
         if (arena) {
             node->value = arena_alloc(arena, value_len);
         } else {
@@ -158,6 +179,7 @@ MemTable* memtable_create(size_t arena_size) {
     mt->level = 1;
     mt->count = 0;
     mt->size_bytes = 0;
+    mt->level_seed = 2463534242u;
     
     return mt;
 }
@@ -168,6 +190,12 @@ void memtable_destroy(MemTable* mt) {
     // Arena frees all nodes at once - no need to traverse
     arena_destroy(mt->arena);
     free(mt);
+}
+
+// The arena is counted instead of size_bytes because overwriting a key uses
+// up new space without adding to size_bytes.
+bool memtable_is_full(MemTable* mt, size_t limit) {
+    return mt->arena->used >= limit;
 }
 
 // Compare keys
@@ -204,7 +232,7 @@ int memtable_put(MemTable* mt, const char* key, size_t key_len,
         // Update existing - need to reallocate value
         size_t old_size = current->value_len;
         
-        if (value && value_len > 0) {
+        if (value) {
             void* new_value = arena_alloc(mt->arena, value_len);
             if (!new_value) return -1;
             
@@ -226,7 +254,7 @@ int memtable_put(MemTable* mt, const char* key, size_t key_len,
     }
     
     // Insert new node
-    int new_level = random_level();
+    int new_level = random_level(mt);
     
     if (new_level > mt->level) {
         for (int i = mt->level; i < new_level; i++) {

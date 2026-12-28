@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <fnmatch.h>
 #include <unistd.h>
 #include <sys/time.h>
 #endif
@@ -204,6 +205,15 @@ int file_write_all(const char* path, const void* data, size_t size) {
     return (written == size) ? 0 : -1;
 }
 
+int file_sync(FILE* file) {
+    if (!file || fflush(file) != 0) return -1;
+#ifdef _WIN32
+    return _commit(_fileno(file));
+#else
+    return fsync(fileno(file));
+#endif
+}
+
 int ensure_directory(const char* path) {
     if (!path) return -1;
     
@@ -303,9 +313,9 @@ char** list_files(const char* dir, const char* pattern, int* count_out) {
     
     struct dirent* entry;
     while ((entry = readdir(d)) != NULL) {
-        if (entry->d_type == DT_REG) {
-            // Simple pattern matching (just suffix)
-            if (!pattern || str_ends_with(entry->d_name, pattern)) {
+        // Some filesystems don't report a type
+        if (entry->d_type == DT_REG || entry->d_type == DT_UNKNOWN) {
+            if (!pattern || fnmatch(pattern, entry->d_name, 0) == 0) {
                 if (*count_out >= capacity) {
                     capacity = capacity ? capacity * 2 : 16;
                     files = (char**)realloc(files, capacity * sizeof(char*));

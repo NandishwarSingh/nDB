@@ -65,10 +65,19 @@ typedef struct {
 } WALContext;
 
 // --- Arena Allocator ---
-typedef struct {
-    char* buffer;
+// A chain of blocks. A full block gets a new one in front of it, so an
+// allocation only fails when the system is out of memory.
+typedef struct ArenaBlock {
+    struct ArenaBlock* next;
     size_t size;
     size_t offset;
+    char data[];
+} ArenaBlock;
+
+typedef struct {
+    ArenaBlock* blocks;     // Newest first
+    size_t block_size;
+    size_t used;            // Bytes handed out across all blocks
 } Arena;
 
 Arena* arena_create(size_t size);
@@ -95,11 +104,13 @@ typedef struct {
     size_t count;
     size_t size_bytes;
     Arena* arena;
+    uint32_t level_seed;    // Picks skip list levels
 } MemTable;
 
 // MemTable operations
 MemTable* memtable_create(size_t arena_size);
 void memtable_destroy(MemTable* mt);
+bool memtable_is_full(MemTable* mt, size_t limit);
 int memtable_put(MemTable* mt, const char* key, size_t key_len, 
                  const void* value, size_t value_len);
 int memtable_delete(MemTable* mt, const char* key, size_t key_len);
@@ -149,6 +160,7 @@ typedef struct {
     uint64_t entry_count;
     void* index_data;
     size_t index_size;
+    const uint8_t** index_entries;  // Where each index entry starts, in key order
     void* bloom_filter;
     size_t bloom_size;
 } SSTableReader;
@@ -158,7 +170,9 @@ SSTableReader* sstable_open(const char* path);
 void sstable_close(SSTableReader* reader);
 int sstable_get(SSTableReader* reader, const char* key, size_t key_len,
                 void** value_out, size_t* value_len_out, bool* is_tombstone);
-int sstable_write(const char* path, MemTable* mt);
+// Writes and syncs the file. Tombstones can only be left out when no older
+// SSTable could still hold the deleted key.
+int sstable_write(const char* path, MemTable* mt, bool keep_tombstones);
 
 // --- Bloom Filter ---
 typedef struct {
@@ -188,6 +202,12 @@ int wal_sync(WALContext* wal);
 int wal_recover(WALContext* wal, MemTable* mt);
 void wal_truncate(WALContext* wal);
 
+// Set the log aside while its memtable is flushed and start an empty one.
+// wal_open_rotated finds a log left behind by a crash before the flush finished.
+int wal_rotate(WALContext* wal);
+void wal_discard_rotated(WALContext* wal);
+WALContext* wal_open_rotated(const char* path);
+
 // --- Stall Statistics (for monitoring write stalls) ---
 typedef struct {
     uint64_t flush_stalls;        // Times blocked waiting for flush
@@ -207,9 +227,6 @@ typedef struct {
     float compaction_threshold;   // Trigger compaction at this fraction (default: 0.8)
 } LSMOptions;
 
-// Forward declaration for flush worker
-struct FlushWorker;
-
 // --- LSM Engine ---
 typedef struct LSMEngine {
     char* data_dir;
@@ -217,8 +234,7 @@ typedef struct LSMEngine {
     
     // Dual memtable architecture for stall prevention
     MemTable* active_memtable;      // Currently accepting writes
-    MemTable* immutable_memtable;   // Waiting for background flush
-    MemTable* flushing_memtable;    // Legacy: being flushed (NULL when using async)
+    MemTable* immutable_memtable;   // Full, being written to an SSTable
     
     // SSTables (sorted by age, newest first)
     SSTableReader** sstables;
@@ -236,17 +252,16 @@ typedef struct LSMEngine {
     
     // Background workers
     struct CompactionWorker* compaction_worker;
-    struct FlushWorker* flush_worker;
     
-    // Synchronization
+    // Synchronization. Take lock before rwlock when both are needed.
+    //   lock:   held for a whole flush or compaction, so they never overlap
+    //   rwlock: guards the memtables, the WAL, the SSTable list and the counters
 #ifdef _WIN32
     CRITICAL_SECTION lock;
     SRWLOCK rwlock;
-    CONDITION_VARIABLE flush_complete;  // Signal when flush done
 #else
     pthread_mutex_t lock;
     pthread_rwlock_t rwlock;
-    pthread_cond_t flush_complete;      // Signal when flush done
 #endif
 
     // Statistics
@@ -270,6 +285,22 @@ int lsm_delete(LSMEngine* lsm, const char* key, size_t key_len);
 int lsm_flush(LSMEngine* lsm);
 int lsm_compact(LSMEngine* lsm);
 int lsm_recover(LSMEngine* lsm);
+int lsm_sstable_count(LSMEngine* lsm);
+
+// Every key and value at this moment, merged into one memtable.
+// The caller destroys it. Deleted keys are in it as tombstones.
+MemTable* lsm_snapshot(LSMEngine* lsm);
+
+typedef struct {
+    uint64_t keys_written;
+    uint64_t keys_deleted;
+    uint64_t bytes_written;
+    uint64_t current_lsn;
+    int sstable_count;
+    size_t memtable_bytes;
+} LSMStats;
+
+LSMStats lsm_get_stats(LSMEngine* lsm);
 
 // Stall statistics
 StallStats lsm_get_stall_stats(LSMEngine* lsm);

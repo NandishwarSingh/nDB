@@ -24,8 +24,8 @@ typedef enum {
 // Compaction worker context
 typedef struct CompactionWorker {
     struct LSMEngine* lsm;
-    volatile CompactionState state;
-    volatile bool shutdown;
+    CompactionState state;
+    bool shutdown;
     
 #ifdef _WIN32
     HANDLE thread;

@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+// The tests are asserts, so keep them in optimized builds
+#undef NDEBUG
 #include <assert.h>
 
 #define TEST(name) printf("Running test: %s... ", #name); fflush(stdout)

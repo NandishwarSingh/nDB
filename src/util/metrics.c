@@ -4,6 +4,7 @@
  */
 
 #include "metrics.h"
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -213,11 +214,11 @@ char* metrics_to_json(ServerMetrics* m) {
         get_json ? get_json : "",
         put_json ? put_json : "",
         del_json ? del_json : "",
-        (unsigned long long)m->total_gets,
-        (unsigned long long)m->total_puts,
-        (unsigned long long)m->total_deletes,
-        (unsigned long long)m->get_hits,
-        (unsigned long long)m->get_misses);
+        (unsigned long long)atomic_u64_get(&m->total_gets),
+        (unsigned long long)atomic_u64_get(&m->total_puts),
+        (unsigned long long)atomic_u64_get(&m->total_deletes),
+        (unsigned long long)atomic_u64_get(&m->get_hits),
+        (unsigned long long)atomic_u64_get(&m->get_misses));
     
     free(get_json);
     free(put_json);

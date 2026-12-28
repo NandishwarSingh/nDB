@@ -10,14 +10,6 @@
 #include <stdio.h>
 #include <errno.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#include <io.h>
-#define fsync(fd) _commit(fd)
-#else
-#include <unistd.h>
-#endif
-
 // WAL file header size
 #define WAL_HEADER_SIZE sizeof(WALHeader)
 
@@ -146,13 +138,7 @@ int wal_append(WALContext* wal, WALEntryType type,
 int wal_sync(WALContext* wal) {
     if (!wal || !wal->file) return -1;
     
-    fflush(wal->file);
-    
-#ifdef _WIN32
-    return _commit(_fileno(wal->file));
-#else
-    return fsync(fileno(wal->file));
-#endif
+    return file_sync(wal->file);
 }
 
 int wal_recover(WALContext* wal, MemTable* mt) {
@@ -278,4 +264,45 @@ void wal_truncate(WALContext* wal) {
     wal->file = fopen(wal->path, "wb+");
     wal->file_size = 0;
     // Keep current_lsn for monotonicity
+}
+
+// The log being flushed sits next to the current one: wal.ndb.flushing
+static void rotated_path(const char* path, char* out, size_t out_size) {
+    snprintf(out, out_size, "%s.flushing", path);
+}
+
+int wal_rotate(WALContext* wal) {
+    if (!wal || !wal->file) return -1;
+    
+    char old_path[1100];
+    rotated_path(wal->path, old_path, sizeof(old_path));
+    
+    fclose(wal->file);
+    int result = rename(wal->path, old_path);
+    if (result == 0) {
+        wal->file = fopen(wal->path, "wb+");
+        if (wal->file) {
+            wal->file_size = 0;
+            return 0;
+        }
+        rename(old_path, wal->path);
+    }
+    
+    // Could not start a new log, so keep appending to the current one
+    wal->file = fopen(wal->path, "ab+");
+    return -1;
+}
+
+void wal_discard_rotated(WALContext* wal) {
+    if (!wal) return;
+    
+    char old_path[1100];
+    rotated_path(wal->path, old_path, sizeof(old_path));
+    remove(old_path);
+}
+
+WALContext* wal_open_rotated(const char* path) {
+    char old_path[1100];
+    rotated_path(path, old_path, sizeof(old_path));
+    return file_exists(old_path) ? wal_open(old_path) : NULL;
 }

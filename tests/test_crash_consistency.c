@@ -6,9 +6,12 @@
 #include "storage.h"
 #include "compaction.h"
 #include "util.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+// The tests are asserts, so keep them in optimized builds
+#undef NDEBUG
 #include <assert.h>
 #include <time.h>
 
@@ -21,6 +24,8 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <signal.h>
+#include <sys/wait.h>
 #endif
 
 #define TEST(name) printf("Running test: %s... ", #name); fflush(stdout)
@@ -424,6 +429,121 @@ static void test_background_compaction(void) {
     PASS();
 }
 
+#ifndef _WIN32
+// Test 6: Kill the process while four threads write, then check that every
+// write it reported as done is still there
+#define KILL_THREADS 4
+#define KILL_MAX_WRITES 200000
+
+static LSMOptions kill_test_options(void) {
+    LSMOptions opts = {
+        .data_dir = TEST_DIR,
+        .memtable_size = 8 * 1024,   // Flushes and compactions all the time
+        .max_sstables = 4,
+        .durability_mode = SYNC_PER_WRITE,
+        .background_compaction = 1
+    };
+    return opts;
+}
+
+typedef struct {
+    LSMEngine* lsm;
+    int round;
+    int id;
+    int done_pipe;
+} KillArgs;
+
+static THREAD_FUNC kill_test_writer(void* arg) {
+    KillArgs* args = (KillArgs*)arg;
+    for (int i = 0; i < KILL_MAX_WRITES; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "r%d-t%d-%06d", args->round, args->id, i);
+        if (lsm_put(args->lsm, key, strlen(key), key, strlen(key)) != 0) break;
+        int done[2] = { args->id, i };
+        if (write(args->done_pipe, done, sizeof(done)) != sizeof(done)) break;
+    }
+    return THREAD_RETURN;
+}
+
+static void test_kill_while_writing(void) {
+    TEST(kill_while_writing);
+    cleanup_test_dir();
+    
+    int last_done[5][KILL_THREADS];
+    int total = 0;
+    
+    for (int round = 0; round < 5; round++) {
+        int fds[2];
+        assert(pipe(fds) == 0);
+        
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            close(fds[0]);
+            LSMOptions opts = kill_test_options();
+            LSMEngine* lsm = lsm_create_with_options(&opts);
+            if (!lsm) _exit(1);
+            
+            Thread threads[KILL_THREADS];
+            KillArgs args[KILL_THREADS];
+            for (int t = 0; t < KILL_THREADS; t++) {
+                args[t] = (KillArgs){ lsm, round, t, fds[1] };
+                if (thread_start(&threads[t], kill_test_writer, &args[t]) != 0) _exit(1);
+            }
+            for (int t = 0; t < KILL_THREADS; t++) thread_join(threads[t]);
+            _exit(0);
+        }
+        
+        close(fds[1]);
+        for (int t = 0; t < KILL_THREADS; t++) last_done[round][t] = -1;
+        
+        // Let it work for a while. The pipe has to be read or the writers stop.
+        int done[2];
+        double kill_at = monotonic_us() + 300000 + round * 37000;
+        bool killed = false;
+        while (read(fds[0], done, sizeof(done)) == sizeof(done)) {
+            last_done[round][done[0]] = done[1];
+            total++;
+            if (!killed && monotonic_us() > kill_at) {
+                kill(child, SIGKILL);
+                killed = true;
+            }
+        }
+        close(fds[0]);
+        
+        int status;
+        waitpid(child, &status, 0);
+        assert(killed && WIFSIGNALED(status));
+        
+        // Every write from this round and the ones before
+        LSMOptions opts = kill_test_options();
+        LSMEngine* lsm = lsm_create_with_options(&opts);
+        assert(lsm != NULL);
+        for (int r = 0; r <= round; r++) {
+            for (int t = 0; t < KILL_THREADS; t++) {
+                for (int i = 0; i <= last_done[r][t]; i++) {
+                    char key[32];
+                    snprintf(key, sizeof(key), "r%d-t%d-%06d", r, t, i);
+                    void* value = NULL;
+                    size_t len = 0;
+                    if (lsm_get(lsm, key, strlen(key), &value, &len) != 0) {
+                        printf("lost %s after kill %d\n", key, round + 1);
+                        exit(1);
+                    }
+                    assert(len == strlen(key) && memcmp(value, key, len) == 0);
+                    free(value);
+                }
+            }
+        }
+        lsm_destroy(lsm);
+    }
+    
+    printf("(5 kills, %d writes kept) ", total);
+    cleanup_test_dir();
+    PASS();
+}
+#endif
+
 int main(void) {
     printf("=== Crash Consistency Tests ===\n\n");
     
@@ -435,6 +555,9 @@ int main(void) {
     test_sync_per_write_mode();
     test_sstable_wal_recovery();
     test_background_compaction();
+#ifndef _WIN32
+    test_kill_while_writing();
+#endif
     
     printf("\n=== All crash consistency tests passed! ===\n");
     

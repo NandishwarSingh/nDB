@@ -6,6 +6,7 @@
 #include "compaction.h"
 #include "metrics.h"
 #include "util.h"
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,35 @@
 #define COMPACTION_CHECK_INTERVAL_MS 100
 #define COMPACTION_COOLDOWN_MS 1000
 
+static void worker_lock(CompactionWorker* worker) {
+#ifdef _WIN32
+    EnterCriticalSection(&worker->state_lock);
+#else
+    pthread_mutex_lock(&worker->mutex);
+#endif
+}
+
+static void worker_unlock(CompactionWorker* worker) {
+#ifdef _WIN32
+    LeaveCriticalSection(&worker->state_lock);
+#else
+    pthread_mutex_unlock(&worker->mutex);
+#endif
+}
+
+static bool is_shutting_down(CompactionWorker* worker) {
+    worker_lock(worker);
+    bool shutdown = worker->shutdown;
+    worker_unlock(worker);
+    return shutdown;
+}
+
+static void set_state(CompactionWorker* worker, CompactionState state) {
+    worker_lock(worker);
+    worker->state = state;
+    worker_unlock(worker);
+}
+
 #ifdef _WIN32
 static unsigned __stdcall compaction_thread_func(void* arg) {
 #else
@@ -26,18 +56,15 @@ static void* compaction_thread_func(void* arg) {
     
     LOG_INFO("Background compaction worker started");
     
-    while (!worker->shutdown) {
+    while (!is_shutting_down(worker)) {
 #ifdef _WIN32
         // Wait for signal or timeout
-        DWORD result = WaitForSingleObject(worker->event, COMPACTION_CHECK_INTERVAL_MS);
+        WaitForSingleObject(worker->event, COMPACTION_CHECK_INTERVAL_MS);
+        ResetEvent(worker->event);
         
-        if (worker->shutdown) break;
-        
-        if (result == WAIT_OBJECT_0 || worker->state == COMPACTION_PENDING) {
-            // Reset event
-            ResetEvent(worker->event);
+        worker_lock(worker);
 #else
-        pthread_mutex_lock(&worker->mutex);
+        worker_lock(worker);
         
         // Wait with timeout
         struct timespec ts;
@@ -48,32 +75,22 @@ static void* compaction_thread_func(void* arg) {
             ts.tv_nsec -= 1000000000;
         }
         
-        pthread_cond_timedwait(&worker->cond, &worker->mutex, &ts);
-        pthread_mutex_unlock(&worker->mutex);
-        
-        if (worker->shutdown) break;
-        
-        if (worker->state == COMPACTION_PENDING) {
+        if (!worker->shutdown && worker->state != COMPACTION_PENDING) {
+            pthread_cond_timedwait(&worker->cond, &worker->mutex, &ts);
+        }
 #endif
+        bool is_pending = !worker->shutdown && worker->state == COMPACTION_PENDING;
+        worker_unlock(worker);
+        
+        if (is_pending) {
             // Check if compaction is actually needed
             if (worker->lsm && 
-                worker->lsm->sstable_count > worker->lsm->max_sstables) {
+                lsm_sstable_count(worker->lsm) > worker->lsm->max_sstables) {
                 
-                // Update state
-#ifdef _WIN32
-                EnterCriticalSection(&worker->state_lock);
-#else
-                pthread_mutex_lock(&worker->mutex);
-#endif
-                worker->state = COMPACTION_RUNNING;
-#ifdef _WIN32
-                LeaveCriticalSection(&worker->state_lock);
-#else
-                pthread_mutex_unlock(&worker->mutex);
-#endif
+                set_state(worker, COMPACTION_RUNNING);
                 
                 LOG_INFO("Background compaction starting (%d SSTables)", 
-                         worker->lsm->sstable_count);
+                         lsm_sstable_count(worker->lsm));
                 
                 uint64_t start_time = get_time_us();
                 
@@ -92,25 +109,13 @@ static void* compaction_thread_func(void* arg) {
                 }
                 
                 // Cooldown to avoid back-to-back compactions
-#ifdef _WIN32
-                Sleep(COMPACTION_COOLDOWN_MS);
-#else
-                usleep(COMPACTION_COOLDOWN_MS * 1000);
-#endif
+                for (int ms = 0; ms < COMPACTION_COOLDOWN_MS && !is_shutting_down(worker); ms += 50) {
+                    sleep_ms(50);
+                }
             }
             
             // Back to idle
-#ifdef _WIN32
-            EnterCriticalSection(&worker->state_lock);
-#else
-            pthread_mutex_lock(&worker->mutex);
-#endif
-            worker->state = COMPACTION_IDLE;
-#ifdef _WIN32
-            LeaveCriticalSection(&worker->state_lock);
-#else
-            pthread_mutex_unlock(&worker->mutex);
-#endif
+            set_state(worker, COMPACTION_IDLE);
         }
     }
     
@@ -164,33 +169,31 @@ CompactionWorker* compaction_worker_create(struct LSMEngine* lsm) {
 }
 
 void compaction_worker_signal(CompactionWorker* worker) {
-    if (!worker || worker->shutdown) return;
+    if (!worker) return;
+    
+    worker_lock(worker);
+    if (worker->state == COMPACTION_IDLE) {
+        worker->state = COMPACTION_PENDING;
+    }
+    worker_unlock(worker);
     
 #ifdef _WIN32
-    EnterCriticalSection(&worker->state_lock);
-    if (worker->state == COMPACTION_IDLE) {
-        worker->state = COMPACTION_PENDING;
-    }
-    LeaveCriticalSection(&worker->state_lock);
     SetEvent(worker->event);
 #else
-    pthread_mutex_lock(&worker->mutex);
-    if (worker->state == COMPACTION_IDLE) {
-        worker->state = COMPACTION_PENDING;
-    }
     pthread_cond_signal(&worker->cond);
-    pthread_mutex_unlock(&worker->mutex);
 #endif
 }
 
 void compaction_worker_destroy(CompactionWorker* worker) {
     if (!worker) return;
     
+    worker_lock(worker);
     worker->shutdown = true;
+    worker_unlock(worker);
     
 #ifdef _WIN32
     SetEvent(worker->event);
-    WaitForSingleObject(worker->thread, 5000);
+    WaitForSingleObject(worker->thread, INFINITE);
     CloseHandle(worker->thread);
     CloseHandle(worker->event);
     DeleteCriticalSection(&worker->state_lock);
@@ -207,17 +210,8 @@ void compaction_worker_destroy(CompactionWorker* worker) {
 CompactionState compaction_worker_get_state(CompactionWorker* worker) {
     if (!worker) return COMPACTION_IDLE;
     
-    CompactionState state;
-    
-#ifdef _WIN32
-    EnterCriticalSection(&worker->state_lock);
-    state = worker->state;
-    LeaveCriticalSection(&worker->state_lock);
-#else
-    pthread_mutex_lock(&worker->mutex);
-    state = worker->state;
-    pthread_mutex_unlock(&worker->mutex);
-#endif
-    
+    worker_lock(worker);
+    CompactionState state = worker->state;
+    worker_unlock(worker);
     return state;
 }
