@@ -1,181 +1,63 @@
-# Benchmarking Guide
+# Benchmarking
 
-How to run and interpret Ndb-C benchmarks.
+Three programs measure nDB. `make bench` builds them into `bin/`.
 
----
+| Program | What it measures | Needs a server |
+|---------|------------------|----------------|
+| `bench_realistic` | The storage engine alone, one thread, no network | no |
+| `benchmark` | One client sending one request at a time | yes, on port 5555 |
+| `stress_test` | 10 to 500 clients at once, 1,000 requests each | yes, on port 5555 |
 
-## Quick Benchmark
+Start the server on an empty folder for the last two, because they write into it.
 
-```powershell
-# Build benchmark
-zig cc -O3 -o bin/bench_realistic.exe tests/bench_realistic.c ^
-  src/util/crc32.c src/util/buffer.c src/util/logger.c src/util/metrics.c ^
-  src/storage/memtable.c src/storage/wal.c src/storage/bloom.c ^
-  src/storage/sstable.c src/storage/lsm.c src/storage/compaction.c ^
-  src/sql/parser.c src/sql/executor.c src/server/server.c ^
-  -I./include -I./src -lws2_32
+## Results
 
-# Run all benchmarks (60 seconds each)
-.\bin\bench_realistic.exe --duration 60
+Measured on 29 December 2026 on two laptops, one run each: a MacBook Air (Apple M5, macOS) and a Ryzen 5 4600H with a Samsung NVMe SSD (Ubuntu 24.04, GCC 13).
+
+The engine, with 16-byte keys and 100-byte values:
+
+| | M5 | Ryzen 5 4600H |
+|---|---|---|
+| Half reads, half writes, first 2 seconds | 1,890,000 ops/s | 733,000 ops/s |
+| The same after 8 seconds | 820,000 ops/s | 387,000 ops/s |
+| 99th percentile latency | 2 µs | 4 µs |
+| Writes, log never synced | 1,217,000/s | 355,000/s |
+| Writes, log synced every time | 53,000/s | 790/s |
+| Opening 1,000,000 keys and replaying the log | 12 ms | 40 ms |
+
+Throughput halves within ten seconds. Every merge rewrites the whole database, so it costs more as the data grows. That's the price of having a single level of files.
+
+Synced writes look far cheaper on macOS because `fsync` there doesn't wait for the drive's own cache.
+
+Through the server, from the same machine:
+
+| | M5 | Ryzen 5 4600H |
+|---|---|---|
+| One client, reads and writes | 48,000 to 62,000 requests/s | 18,000 to 20,000 requests/s |
+| 500 clients | 105,000 requests/s, 5% turned away | 25,000 requests/s, 80% turned away |
+
+"Turned away" is the overload reply, which the server sends when more than 256 requests are running. The stress test counts these as failures and doesn't retry them.
+
+## Running it
+
+```sh
+make bench
+./bin/bench_realistic --duration 10 --keys 1000000
 ```
 
----
+| Option | Meaning |
+|--------|---------|
+| `--sustained`, `--p99`, `--recovery`, `--fsync` | Run only that part |
+| `--duration SECONDS` | How long each part runs, 60 by default |
+| `--keys N` | Keys for the recovery part, 100,000 by default |
+| `--csv FILE` | Also write the samples of the sustained part to a file |
 
-## Benchmark Scenarios
+For the other two:
 
-### 1. Sustained Throughput (Decay Test)
-
-Measures throughput stability over time.
-
-```powershell
-.\bin\bench_realistic.exe --sustained --duration 600
+```sh
+./bin/ndb -d ./bench-data -p 5555 &
+./bin/benchmark
+./bin/stress_test
 ```
 
-**What it proves:** LSM handles sustained writes without degradation.
-
-**Interpretation:**
-| Decay | Rating |
-|-------|--------|
-| < 10% | EXCELLENT |
-| 10-20% | GOOD |
-| > 20% | NEEDS WORK |
-
----
-
-### 2. p99 Under Load
-
-Measures tail latency at saturation.
-
-```powershell
-.\bin\bench_realistic.exe --p99 --duration 60
-```
-
-**Pass criteria:**
-- p99 < 10ms
-- p999 < 50ms
-
----
-
-### 3. Crash Recovery Time
-
-Measures recovery after simulated crash.
-
-```powershell
-.\bin\bench_realistic.exe --recovery --keys 1000000
-```
-
-**Interpretation:**
-| Recovery Time | Rating |
-|---------------|--------|
-| < 500ms | EXCELLENT |
-| 500-2000ms | GOOD |
-| > 2000ms | SLOW |
-
----
-
-### 4. fsync Throughput
-
-Compares throughput at different durability levels.
-
-```powershell
-.\bin\bench_realistic.exe --fsync --duration 10
-```
-
-**Expected results:**
-| Mode | Throughput | Notes |
-|------|------------|-------|
-| SYNC_NONE | 100% | Baseline |
-| SYNC_BATCHED | 90-100% | Minimal overhead |
-| SYNC_PER_WRITE | 1-5% | fsync per op |
-
----
-
-## Command Line Options
-
-| Option | Description |
-|--------|-------------|
-| `--all` | Run all benchmarks (default) |
-| `--sustained` | Sustained throughput only |
-| `--p99` | Tail latency only |
-| `--recovery` | Crash recovery only |
-| `--fsync` | Durability comparison only |
-| `--duration <sec>` | Test duration (default: 60) |
-| `--keys <num>` | Keys for recovery (default: 100000) |
-| `--csv <file>` | Output CSV for graphing |
-
----
-
-## CSV Output
-
-```powershell
-.\bin\bench_realistic.exe --csv results.csv
-```
-
-Format:
-```csv
-scenario,timestamp_ms,ops_sec,p50_us,p95_us,p99_us,p999_us
-sustained,1706345000000,125000,15,45,120,500
-sustained,1706345010000,123000,16,48,125,520
-```
-
-Graph with Python:
-```python
-import pandas as pd
-import matplotlib.pyplot as plt
-
-df = pd.read_csv('results.csv')
-plt.plot(df['timestamp_ms'], df['ops_sec'])
-plt.xlabel('Time')
-plt.ylabel('ops/sec')
-plt.savefig('throughput.png')
-```
-
----
-
-## Fair Comparisons
-
-When comparing to Redis/MongoDB/SQLite, use equivalent durability:
-
-| Ndb-C Mode | Redis | MongoDB | SQLite |
-|------------|-------|---------|--------|
-| `SYNC_NONE` | AOF off | `j:false` | `synchronous=OFF` |
-| `SYNC_BATCHED` | `everysec` | `j:true` | `synchronous=NORMAL` |
-| `SYNC_PER_WRITE` | `always` | `w:majority,j:true` | `synchronous=FULL` |
-
-> **Don't compare Ndb-C SYNC_BATCHED with Redis AOF-off** — that's unfair.
-
----
-
-## Sample Results
-
-```
-╔═══════════════════════════════════════════════════════════╗
-║       Ndb-C Realistic Benchmark Suite                     ║
-╚═══════════════════════════════════════════════════════════╝
-
-[sustained_throughput] 60 second mixed workload
-  Start:  956,000 ops/sec
-  End:    948,000 ops/sec
-  Decay:  0.8% (EXCELLENT)
-  p99:    max 2.0 us
-
-[p99_under_load] Tail latency at 80% saturation
-  Sustained: 765,000 ops/sec
-  p99:  1.0 us (PASS)
-  p999: 8.0 us (PASS)
-
-[crash_recovery_time] Recovery after simulated crash
-  Recovery time: 1 ms (EXCELLENT)
-
-[fsync_throughput] Durability cost
-  SYNC_NONE:      956,568 ops/sec (baseline)
-  SYNC_BATCHED:   897,700 ops/sec (94%)
-  SYNC_PER_WRITE:   1,277 ops/sec (0.1%)
-```
-
----
-
-## Next Steps
-
-- [Configuration](04-configuration.md) — Tune for your workload
-- [Operations](05-operations.md) — Production monitoring
+Percentiles from `bench_realistic` are rounded up to a power of two. If you compare nDB with another database, match the durability: Redis without its append-only file is like `SYNC_NONE`, and `appendfsync always` is like `SYNC_PER_WRITE`.

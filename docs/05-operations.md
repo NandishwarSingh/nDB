@@ -1,182 +1,40 @@
-# Operations Guide
+# Operations
 
-Production deployment, monitoring, and maintenance.
+Running the server day to day: checking on it, backing it up, and what it doesn't protect you from.
 
----
+## Before you expose it
 
-## Server-Side Metrics
+nDB has no login and no encryption, and the server listens on every interface. Anyone who can reach the port can read, change and delete everything. Keep the port behind a firewall, or reach it through an SSH tunnel:
 
-Ndb-C exposes latency metrics via the `MSG_STATS` endpoint.
-
-### Requesting Metrics
-
-```javascript
-// MSG_STATS = 10
-const header = Buffer.alloc(5);
-header[0] = 10;
-header.writeUInt32BE(0, 1);  // Empty payload
-client.write(header);
+```sh
+ssh -L 5555:localhost:5555 you@server
 ```
 
-### Response Format
+## Checking on it
 
-```json
-{
-  "get": {
-    "count": 50000,
-    "sum_us": 750000,
-    "min_us": 5,
-    "max_us": 2500,
-    "p50_us": 15,
-    "p95_us": 45,
-    "p99_us": 120,
-    "p999_us": 500
-  },
-  "put": {
-    "count": 50000,
-    "sum_us": 1250000,
-    "min_us": 10,
-    "max_us": 5000,
-    "p50_us": 25,
-    "p95_us": 80,
-    "p99_us": 200,
-    "p999_us": 800
-  },
-  "delete": {
-    "count": 1000,
-    "sum_us": 20000,
-    "min_us": 8,
-    "max_us": 300,
-    "p50_us": 20,
-    "p95_us": 60,
-    "p99_us": 150,
-    "p999_us": 400
-  }
-}
+Send `MSG_PING` (8) with an empty body. A healthy server answers `MSG_PONG` (9).
+
+`MSG_STATS` (10) returns request counts and latencies, described in the [protocol reference](03-api-reference.md#stats). The SQL statement `STATS` returns six numbers about the engine: keys written, keys deleted, bytes written, SSTables, memtable bytes, and the number of the last write.
+
+The server logs to stderr. Look for `ERROR`: a failed flush, for example a full disk, is logged and tried again on the next write, and the data stays in the log until it works.
+
+## Stopping it
+
+Ctrl+C or `SIGTERM` stops it cleanly. It closes the client connections, waits for requests that are running, and writes the memtable to disk. If it's killed instead, the next start replays the log.
+
+## Backups
+
+Stop the server and copy the data folder. Copying it while the server runs isn't safe, because a merge can delete files halfway through the copy.
+
+```sh
+cp -r data backup-$(date +%Y%m%d)
 ```
 
----
+To restore, put the folder back and start the server.
 
-## Key Metrics to Monitor
+## Limits to plan for
 
-| Metric | Healthy Range | Action if Exceeded |
-|--------|---------------|-------------------|
-| GET p99 | < 10ms | Check disk I/O, compact |
-| PUT p99 | < 20ms | Check WAL, reduce durability |
-| p999 | < 100ms | Investigate outliers |
-| Throughput decay | < 10% | Tune compaction |
-
----
-
-## Health Check
-
-Use `MSG_PING` (8) for health checks:
-
-```javascript
-const header = Buffer.alloc(5);
-header[0] = 8;  // MSG_PING
-header.writeUInt32BE(0, 1);
-client.write(header);
-
-// Expect MSG_PONG (9) response
-```
-
----
-
-## Graceful Shutdown
-
-1. Stop accepting new connections
-2. Drain pending requests
-3. Flush MemTable to SSTable
-4. Sync WAL
-5. Close files
-
-Press **Ctrl+C** for graceful shutdown.
-
----
-
-## Backup and Recovery
-
-### Backup
-
-1. **Hot backup** — Copy data directory while running
-   ```powershell
-   xcopy /E /I data\ backup\data_20260127\
-   ```
-
-2. **Cold backup** — Stop server, copy files
-   ```powershell
-   .\bin\ndb.exe --stop
-   xcopy /E /I data\ backup\
-   ```
-
-### Recovery
-
-1. Restore data directory
-2. Start server — WAL replay happens automatically
-
-```powershell
-xcopy /E /I backup\data_20260127\ data\
-.\bin\ndb.exe -d ./data
-```
-
----
-
-## Performance Tips
-
-### Connection Pooling
-
-```javascript
-// Create pool on startup
-const pool = [];
-for (let i = 0; i < 10; i++) {
-    const client = new NdbClient();
-    await client.connect();
-    pool.push(client);
-}
-
-// Reuse connections
-function getClient() {
-    return pool[Math.floor(Math.random() * pool.length)];
-}
-```
-
-### Batch Writes
-
-```javascript
-// Avoid: 1000 round trips
-for (const item of items) await db.put(item.key, item.value);
-
-// Better: Pipeline writes
-const promises = items.map(i => db.put(i.key, i.value));
-await Promise.all(promises);
-```
-
-### Key Design
-
-```javascript
-// Good: Structured keys
-db.put('user:123:profile', {...});
-db.put('user:123:settings', {...});
-db.put('order:456:items', {...});
-
-// Bad: Giant nested objects
-db.put('all_data', {users: [...], orders: [...]});
-```
-
----
-
-## Monitoring Checklist
-
-- [ ] p99 latency < 10ms
-- [ ] Throughput stable over time
-- [ ] Disk usage not growing unbounded
-- [ ] Connection count within limits
-- [ ] No error responses in logs
-
----
-
-## Next Steps
-
-- [Benchmarking](06-benchmarking.md) — Performance testing
-- [Configuration](04-configuration.md) — Tuning options
+- The data has to fit in RAM, since merges and `SELECT` build their result in memory.
+- One process per data folder. nDB doesn't lock it, and two servers on the same folder will damage it.
+- 16 MB per message, so that's also the largest value over the network.
+- 256 requests at once. More get an "overloaded" reply.

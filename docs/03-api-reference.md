@@ -1,281 +1,177 @@
-# API Reference
+# Protocol
 
-Complete reference for Ndb-C's binary protocol and message types.
+The server speaks a small binary protocol over TCP. Requests on one connection are answered in order.
 
----
+## Messages
 
-## Protocol Overview
+Every message, in both directions, is a 5-byte header and a body:
 
-Ndb-C uses a simple **binary protocol** over TCP:
+| Bytes | Content |
+|-------|---------|
+| 0 | Message type |
+| 1 to 4 | Length of the body, big-endian |
+| 5 onwards | Body, usually JSON |
 
+A body can be up to 16 MB. The server closes the connection if the length is bigger than that.
+
+| Type | Name | Direction | Body |
+|------|------|-----------|------|
+| 1 | `MSG_QUERY` | request | SQL text |
+| 3 | `MSG_PUT` | request | `{"key":"...","value":"..."}` |
+| 4 | `MSG_GET` | request | `{"key":"..."}` |
+| 5 | `MSG_DELETE` | request | `{"key":"..."}` |
+| 6 | `MSG_OK` | reply | JSON |
+| 7 | `MSG_ERROR` | reply | `{"error":"..."}` |
+| 8 | `MSG_PING` | request | empty |
+| 9 | `MSG_PONG` | reply | `{}` |
+| 10 | `MSG_STATS` | request | empty |
+| 11 to 15 | `MSG_BLOB_*` | request | see [Blob storage](09-blob-storage.md#over-the-network) |
+
+## PUT, GET and DELETE
+
+Keys and values are JSON strings. To store a document, encode it as a string first, the way the clients below do. Binary data that isn't valid text belongs in a [blob](09-blob-storage.md).
+
+| Request | Reply |
+|---------|-------|
+| PUT `{"key":"user:1","value":"Asha"}` | `{"status":"ok"}` |
+| GET `{"key":"user:1"}` | `{"status":"ok","value":"Asha"}` |
+| GET `{"key":"nobody"}` | `{"status":"not_found"}` |
+| DELETE `{"key":"user:1"}` | `{"status":"ok"}`, whether or not the key existed |
+
+A missing key is a `MSG_OK`, not an error.
+
+## QUERY
+
+The body is one [SQL statement](07-sql-reference.md) as plain text. Each row in the reply is an array of its values:
+
+```json
+{"status":"ok","rows":[["user:1","Asha"],["user:2","Ravi"]],"affected":0}
 ```
-┌──────────────┬────────────────────┬─────────────────────┐
-│ Type (1 byte)│ Length (4 bytes BE)│ Payload (JSON/SQL)  │
-└──────────────┴────────────────────┴─────────────────────┘
-```
 
-- **Type**: Message type code (1-10)
-- **Length**: Payload length in bytes (big-endian)
-- **Payload**: JSON or raw SQL string
+`affected` is the number of keys a statement wrote or deleted.
 
----
+## STATS
 
-## Message Types
+Latency is measured inside the server and counted since it started. The keys are `get_latency`, `put_latency`, `delete_latency` and `counters`:
 
-| Code | Name | Direction | Description |
-|------|------|-----------|-------------|
-| 1 | `MSG_QUERY` | Request | Execute SQL query |
-| 2 | `MSG_QUERY_RESULT` | Response | SQL query result |
-| 3 | `MSG_PUT` | Request | Store key-value pair |
-| 4 | `MSG_GET` | Request | Retrieve value by key |
-| 5 | `MSG_DELETE` | Request | Delete key |
-| 6 | `MSG_OK` | Response | Success response |
-| 7 | `MSG_ERROR` | Response | Error response |
-| 8 | `MSG_PING` | Request | Health check |
-| 9 | `MSG_PONG` | Response | Health check response |
-| 10 | `MSG_STATS` | Request | Get server metrics |
-| 11 | `MSG_BLOB_PUT` | Request | Upload blob chunk |
-| 12 | `MSG_BLOB_GET` | Request | Download blob chunk |
-| 13 | `MSG_BLOB_DELETE` | Request | Delete blob |
-| 14 | `MSG_BLOB_INFO` | Request | Get blob metadata |
-| 15 | `MSG_BLOB_STREAM` | Request | Stream all chunks |
-
-> See [Blob Storage](09-blob-storage.md) for detailed blob API documentation.
-
----
-
-## MSG_PUT (3)
-
-Store a key-value pair.
-
-### Request
 ```json
 {
-  "key": "user:123",
-  "value": "{\"name\":\"Alice\",\"age\":30}"
+  "get_latency": {"count": 2, "avg_us": 0.50, "min_us": 0, "max_us": 1, "p50_us": 1, "p95_us": 1, "p99_us": 1, "p999_us": 1},
+  "counters": {"total_gets": 2, "total_puts": 1, "total_deletes": 0, "get_hits": 2, "get_misses": 0}
 }
 ```
 
-### Response (MSG_OK)
-```json
-{
-  "success": true
-}
-```
+Percentiles are rounded up to a power of two, so read a `p99_us` of 64 as "between 32 and 64 microseconds".
 
-### Example (Node.js)
-```javascript
-const payload = JSON.stringify({ key: 'hello', value: 'world' });
-const header = Buffer.alloc(5);
-header[0] = 3; // MSG_PUT
-header.writeUInt32BE(payload.length, 1);
-socket.write(Buffer.concat([header, Buffer.from(payload)]));
-```
+## Errors
 
----
+`MSG_ERROR` carries a message for a person to read, such as `{"error":"Unknown command"}`. The connection stays open. Only the overload reply has a code, `{"error":"Server overloaded","code":503}`. It means more than 256 requests were running, so wait a moment and send it again.
 
-## MSG_GET (4)
+## Clients
 
-Retrieve a value by key.
-
-### Request
-```json
-{
-  "key": "user:123"
-}
-```
-
-### Response (MSG_OK)
-```json
-{
-  "value": "{\"name\":\"Alice\",\"age\":30}",
-  "found": true
-}
-```
-
-If key not found:
-```json
-{
-  "value": null,
-  "found": false
-}
-```
-
----
-
-## MSG_DELETE (5)
-
-Delete a key.
-
-### Request
-```json
-{
-  "key": "user:123"
-}
-```
-
-### Response (MSG_OK)
-```json
-{
-  "success": true
-}
-```
-
----
-
-## MSG_QUERY (1)
-
-Execute an SQL query.
-
-### Request
-Raw SQL string (not JSON):
-```sql
-SELECT * FROM kv WHERE key = 'user:123'
-```
-
-### Response (MSG_QUERY_RESULT)
-```json
-{
-  "rows": [
-    {"key": "user:123", "value": "{\"name\":\"Alice\"}"}
-  ],
-  "affected": 1
-}
-```
-
----
-
-## MSG_PING (8)
-
-Health check / keep-alive.
-
-### Request
-Empty payload (length = 0)
-
-### Response (MSG_PONG = 9)
-Empty payload
-
----
-
-## MSG_STATS (10)
-
-Get server-side latency metrics.
-
-### Request
-Empty payload (length = 0)
-
-### Response
-```json
-{
-  "get": {
-    "count": 50000,
-    "p50_us": 15,
-    "p95_us": 45,
-    "p99_us": 120,
-    "p999_us": 500
-  },
-  "put": {
-    "count": 50000,
-    "p50_us": 25,
-    "p95_us": 80,
-    "p99_us": 200,
-    "p999_us": 800
-  },
-  "delete": {
-    "count": 1000,
-    "p50_us": 20,
-    "p95_us": 60,
-    "p99_us": 150,
-    "p999_us": 400
-  }
-}
-```
-
----
-
-## Error Responses
-
-### MSG_ERROR (7)
-```json
-{
-  "error": "Key not found",
-  "code": 404
-}
-```
-
-### Common Error Codes
-
-| Code | Description |
-|------|-------------|
-| 400 | Bad request (malformed JSON) |
-| 404 | Key not found |
-| 500 | Internal server error |
-
----
-
-## Example Clients
-
-### Node.js
-
-```javascript
-class NdbClient {
-    constructor(host = 'localhost', port = 5555) {
-        this.socket = new net.Socket();
-        this.pending = [];
-    }
-
-    connect() {
-        return new Promise((resolve) => {
-            this.socket.connect(5555, 'localhost', resolve);
-            this.socket.on('data', (data) => this.handleResponse(data));
-        });
-    }
-
-    send(type, payload) {
-        return new Promise((resolve) => {
-            const data = Buffer.from(JSON.stringify(payload));
-            const header = Buffer.alloc(5);
-            header[0] = type;
-            header.writeUInt32BE(data.length, 1);
-            this.pending.push(resolve);
-            this.socket.write(Buffer.concat([header, data]));
-        });
-    }
-
-    put(key, value) { return this.send(3, { key, value }); }
-    get(key) { return this.send(4, { key }); }
-    delete(key) { return this.send(5, { key }); }
-}
-```
+Both keep one connection and store any value JSON can hold.
 
 ### Python
 
 ```python
-import socket, struct, json
+import json, socket, struct
 
 class NdbClient:
-    def __init__(self, host='localhost', port=5555):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.connect((host, port))
-    
-    def _send(self, msg_type, data):
-        payload = json.dumps(data).encode('utf-8')
-        header = struct.pack('>BI', msg_type, len(payload))
-        self.sock.send(header + payload)
-        
-        resp_header = self.sock.recv(5)
-        _, resp_len = struct.unpack('>BI', resp_header)
-        return json.loads(self.sock.recv(resp_len))
-    
-    def put(self, key, value): return self._send(3, {'key': key, 'value': value})
-    def get(self, key): return self._send(4, {'key': key})
-    def delete(self, key): return self._send(5, {'key': key})
+    def __init__(self, host="localhost", port=5555):
+        self.sock = socket.create_connection((host, port))
+        self.reader = self.sock.makefile("rb")
+
+    def request(self, kind, body=""):
+        data = body.encode()
+        self.sock.sendall(struct.pack(">BI", kind, len(data)) + data)
+        kind, length = struct.unpack(">BI", self.reader.read(5))
+        reply = json.loads(self.reader.read(length))
+        if kind == 7:
+            raise RuntimeError(reply["error"])
+        return reply
+
+    def put(self, key, value):
+        self.request(3, json.dumps({"key": key, "value": json.dumps(value)}))
+
+    def get(self, key):
+        reply = self.request(4, json.dumps({"key": key}))
+        return json.loads(reply["value"]) if "value" in reply else None
+
+    def delete(self, key):
+        self.request(5, json.dumps({"key": key}))
+
+    def query(self, sql):
+        return self.request(1, sql)["rows"]
+
+db = NdbClient()
+db.put("user:1", {"name": "Asha", "age": 30})
+print(db.get("user:1")["name"])
+print(db.query("SELECT * FROM kv WHERE key = 'user:1'"))
 ```
 
----
+### Node.js
 
-## Next Steps
+A `data` event can hold half a reply or several, so the client collects bytes until it has a whole one.
 
-- [Configuration](04-configuration.md) — Durability modes
-- [SQL Reference](07-sql-reference.md) — SQL syntax
-- [Blob Storage](09-blob-storage.md) — Large file storage
+```javascript
+const net = require('net');
+
+class NdbClient {
+  constructor(host = 'localhost', port = 5555) {
+    this.waiting = [];
+    this.received = Buffer.alloc(0);
+    this.socket = net.connect(port, host);
+    this.socket.setNoDelay(true);
+    this.socket.on('data', (data) => this.receive(data));
+    this.socket.on('error', (error) => this.waiting.splice(0).forEach((w) => w.reject(error)));
+  }
+
+  receive(data) {
+    this.received = Buffer.concat([this.received, data]);
+    while (this.received.length >= 5) {
+      const end = 5 + this.received.readUInt32BE(1);
+      if (this.received.length < end) return;
+      const reply = JSON.parse(this.received.subarray(5, end).toString());
+      const { resolve, reject } = this.waiting.shift();
+      if (this.received[0] === 7) reject(new Error(reply.error));
+      else resolve(reply);
+      this.received = this.received.subarray(end);
+    }
+  }
+
+  request(kind, body = '') {
+    const data = Buffer.from(body);
+    const header = Buffer.alloc(5);
+    header[0] = kind;
+    header.writeUInt32BE(data.length, 1);
+    this.socket.write(Buffer.concat([header, data]));
+    return new Promise((resolve, reject) => this.waiting.push({ resolve, reject }));
+  }
+
+  async put(key, value) {
+    await this.request(3, JSON.stringify({ key, value: JSON.stringify(value) }));
+  }
+
+  async get(key) {
+    const reply = await this.request(4, JSON.stringify({ key }));
+    return 'value' in reply ? JSON.parse(reply.value) : null;
+  }
+
+  async delete(key) {
+    await this.request(5, JSON.stringify({ key }));
+  }
+
+  close() {
+    this.socket.end();
+  }
+}
+
+async function main() {
+  const db = new NdbClient();
+  await db.put('user:1', { name: 'Asha', age: 30 });
+  console.log((await db.get('user:1')).name);
+  db.close();
+}
+
+main();
+```

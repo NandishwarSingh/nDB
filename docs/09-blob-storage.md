@@ -1,195 +1,89 @@
-# Blob Storage
+# Blob storage
 
-Ndb-C supports efficient storage of large binary files (images, videos, audio) using **direct-to-disk chunk storage**.
+For data that isn't text, or is too big for one message. A blob is split into chunks of 1 MB and has a content type.
 
----
+There are two versions, and they don't share data:
 
-## Architecture
+- **Over the network**, chunks are stored in the engine like any other value. They go through the memtable and the merges, so they count towards the data that has to fit in RAM.
+- **`BlobStore` in C** writes each chunk to its own file in `blob_data/`, and keeps only the metadata in the engine. Use this one for large files.
 
-```
-┌───────────────────┬────────────────────────┐
-│  Normal KV Ops    │    Blob Storage        │
-│  (< 64KB values)  │    (any size)          │
-├───────────────────┼────────────────────────┤
-│  Memtable (4MB)   │  blob_data/ directory  │
-│  → WAL → SSTable  │  → chunk files (.bin)  │
-│                   │  Metadata in LSM       │
-└───────────────────┴────────────────────────┘
-```
+## Over the network
 
-**Key benefit:** Blobs bypass the memtable, so storing a 100MB video doesn't affect normal key-value performance.
+Numbers are big-endian. PUT, GET and STREAM take a binary body, INFO and DELETE take JSON.
 
----
+| Type | Name | Body | Reply |
+|------|------|------|-------|
+| 11 | `MSG_BLOB_PUT` | ID length (4), ID, content type length (2), content type, total size (8), chunk number (4), chunk | `{"status":"ok","chunk":0}` |
+| 12 | `MSG_BLOB_GET` | ID length (4), ID, chunk number (4) | Type 12, with the chunk as the body |
+| 13 | `MSG_BLOB_DELETE` | `{"blob_id":"..."}` | `{"status":"deleted"}` |
+| 14 | `MSG_BLOB_INFO` | `{"blob_id":"..."}` | The metadata, below |
+| 15 | `MSG_BLOB_STREAM` | ID length (4), ID | Several messages, below |
 
-## Configuration
+Send chunks of exactly 1 MB (1,048,576 bytes) except the last, numbered from 0. Chunk 0 creates the metadata, so the blob is only listed once that one is stored. An ID can have up to 255 bytes and a content type up to 127.
 
-```c
-// Chunk size (default: 1MB)
-#define BLOB_CHUNK_SIZE (1 * 1024 * 1024)
+```json
+{"blob_id":"photo","content_type":"image/jpeg","total_size":5242880,"chunk_count":5,"created_at":1798502400,"modified_at":1798502400}
 ```
 
-Files stored in: `data_dir/blob_data/`
+STREAM answers with a series of type 15 messages, then an empty `MSG_OK`:
 
----
+1. Total size (8), chunk count (4), content type length (2), content type
+2. For each chunk: its number (4) and its data
 
-## C API
+```python
+import json, socket, struct
 
-### Create BlobStore
+db = socket.create_connection(("localhost", 5555))
+reader = db.makefile("rb")
+
+def request(kind, body):
+    db.sendall(struct.pack(">BI", kind, len(body)) + body)
+    kind, length = struct.unpack(">BI", reader.read(5))
+    return kind, reader.read(length)
+
+CHUNK = 1024 * 1024
+
+def put_blob(name, content_type, data):
+    name, content_type = name.encode(), content_type.encode()
+    for number in range(max(1, -(-len(data) // CHUNK))):
+        chunk = data[number * CHUNK:(number + 1) * CHUNK]
+        kind, reply = request(11, struct.pack(">I", len(name)) + name
+                              + struct.pack(">H", len(content_type)) + content_type
+                              + struct.pack(">QI", len(data), number) + chunk)
+        if kind != 6:
+            raise RuntimeError(reply.decode())
+
+def get_blob(name):
+    info = json.loads(request(14, json.dumps({"blob_id": name}).encode())[1])
+    name = name.encode()
+    return b"".join(request(12, struct.pack(">I", len(name)) + name + struct.pack(">I", number))[1]
+                    for number in range(info["chunk_count"]))
+
+photo = bytes(range(256)) * 10000
+put_blob("photo", "image/jpeg", photo)
+print(get_blob("photo") == photo)
+```
+
+## In C
 
 ```c
 #include "blob.h"
 
-LSMEngine* lsm = lsm_create_with_options(&opts);
-BlobStore* store = blob_store_create("data", lsm);
-```
+BlobStore* store = blob_store_create("./data", engine);
 
-### Store a Blob
+blob_store_put_chunk(store, "photo", "image/jpeg", total_size, 0, chunk, chunk_len);
 
-```c
-// Read file
-FILE* f = fopen("photo.jpg", "rb");
-fseek(f, 0, SEEK_END);
-size_t size = ftell(f);
-fseek(f, 0, SEEK_SET);
-void* data = malloc(size);
-fread(data, 1, size, f);
-fclose(f);
-
-// Store in chunks
-uint32_t chunks = blob_calc_chunk_count(size);
-size_t offset = 0;
-for (uint32_t i = 0; i < chunks; i++) {
-    size_t chunk_len = (i == chunks - 1) 
-        ? (size - offset) 
-        : BLOB_CHUNK_SIZE;
-    
-    blob_store_put_chunk(store, "photo123", "image/jpeg", size, i,
-                        (uint8_t*)data + offset, chunk_len);
-    offset += chunk_len;
-}
-free(data);
-```
-
-### Retrieve a Blob
-
-```c
-BlobMetadata meta;
-blob_store_get_info(store, "photo123", &meta);
-
-// Read all chunks
-uint8_t* buffer = malloc(meta.total_size);
-size_t offset = 0;
-for (uint32_t i = 0; i < meta.chunk_count; i++) {
-    void* chunk;
-    size_t len;
-    blob_store_get_chunk(store, "photo123", i, &chunk, &len);
-    memcpy(buffer + offset, chunk, len);
-    offset += len;
-    free(chunk);
-}
-```
-
-### Stream (Low Memory)
-
-```c
-int save_chunk(void* ctx, uint32_t idx, const void* data, size_t len) {
-    FILE* f = (FILE*)ctx;
-    fwrite(data, 1, len, f);
-    return 0;  // Continue
+void* data;
+size_t len;
+if (blob_store_get_chunk(store, "photo", 0, &data, &len) == 0) {
+    fwrite(data, 1, len, out);
+    free(data);
 }
 
-FILE* out = fopen("output.jpg", "wb");
-blob_store_stream(store, "photo123", save_chunk, out);
-fclose(out);
+blob_store_delete(store, "photo");
+blob_store_destroy(store);
 ```
 
-### Delete
+`blob_store_stream` calls a function of yours for each chunk, so a large blob never has to be in memory whole. IDs become file names, so they can't contain `/`, `\` or `:`.
 
-```c
-blob_store_delete(store, "photo123");
-```
-
----
-
-## Wire Protocol
-
-| Code | Name | Description |
-|------|------|-------------|
-| 11 | `MSG_BLOB_PUT` | Upload chunk |
-| 12 | `MSG_BLOB_GET` | Download chunk |
-| 13 | `MSG_BLOB_DELETE` | Delete blob |
-| 14 | `MSG_BLOB_INFO` | Get metadata |
-| 15 | `MSG_BLOB_STREAM` | Stream all chunks |
-
-### MSG_BLOB_PUT (11)
-
-```json
-{
-  "blob_id": "photo123",
-  "content_type": "image/jpeg",
-  "total_size": 5242880,
-  "chunk_index": 0,
-  "data": "<base64 or binary>"
-}
-```
-
-### MSG_BLOB_GET (12)
-
-```json
-{
-  "blob_id": "photo123",
-  "chunk_index": 0
-}
-```
-
-### MSG_BLOB_INFO (14)
-
-**Response:**
-```json
-{
-  "blob_id": "photo123",
-  "content_type": "image/jpeg",
-  "total_size": 5242880,
-  "chunk_count": 5,
-  "created_at": 1706616000,
-  "modified_at": 1706616000
-}
-```
-
----
-
-## Performance
-
-| Operation | 10MB File | Speed |
-|-----------|-----------|-------|
-| Write | 53 ms | 186 MB/s |
-| Read | 27 ms | 369 MB/s |
-| Stream | 19 ms | 154 MB/s |
-
----
-
-## Crash Recovery
-
-Chunks are written using two-phase commits:
-
-1. Write to `{id}_{chunk}.tmp`
-2. Rename to `{id}_{chunk}.bin`
-
-On startup, incomplete `.tmp` files are automatically deleted.
-
----
-
-## Best Practices
-
-1. **Use streaming** for files > 10MB to minimize memory usage
-2. **Set content_type** for proper MIME handling
-3. **Generate unique blob_ids** (UUID recommended)
-4. **Don't store small values** (< 1KB) as blobs - use regular KV
-
----
-
-## See Also
-
-- [API Reference](03-api-reference.md) — Wire protocol
-- [Configuration](04-configuration.md) — Memtable sizing
-- [Internals](08-internals.md) — Storage architecture
+A chunk is written to a `.tmp` file and then renamed. Leftover `.tmp` files are removed when the store is opened. Chunks aren't synced, so a power cut can still lose ones the operating system hadn't written yet.

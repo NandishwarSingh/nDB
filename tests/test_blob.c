@@ -429,9 +429,18 @@ static void test_binary_patterns_file(BlobStore* store) {
 
 // ============== Main ==============
 
+static void remove_test_dir(void) {
+#ifdef _WIN32
+    if (system("rmdir /S /Q " TEST_DATA_DIR " 2>nul") != 0) { /* nothing to remove */ }
+#else
+    if (system("rm -rf " TEST_DATA_DIR) != 0) { /* nothing to remove */ }
+#endif
+}
+
 int main(int argc, char* argv[]) {
     setbuf(stdout, NULL);
     setbuf(stderr, NULL);
+    remove_test_dir();
     
     printf("\n");
     printf("=============================================================\n");
@@ -505,6 +514,7 @@ int main(int argc, char* argv[]) {
     // Cleanup
     blob_store_destroy(store);
     lsm_destroy(lsm);
+    remove_test_dir();
     
     return tests_failed > 0 ? 1 : 0;
 }

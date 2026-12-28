@@ -1,138 +1,88 @@
-# Quickstart Guide
+# Quickstart
 
-Get Ndb-C running in 5 minutes.
+Build nDB, start the server and store a value.
 
----
+## Build
 
-## Prerequisites
+You need `make` and GCC or Clang.
 
-- **Windows 10+** or **Linux**
-- **Zig compiler** (0.11+) — [Download](https://ziglang.org/download/)
-- **PowerShell** (Windows) or **Terminal** (Linux)
+```sh
+make
+```
 
----
+This leaves the server in `bin/ndb` (`bin\ndb.exe` on Windows). `make test` builds and runs the tests, which takes a few seconds.
 
-## 1. Build
+`make` calls `gcc`. To use another compiler, name it: `make CC=clang`.
 
-```powershell
-cd C:\path\to\Ndb-C
+### Windows without make
 
-# Build release version
-zig cc -O3 -o bin/ndb.exe ^
-  src/util/crc32.c src/util/buffer.c src/util/logger.c src/util/metrics.c ^
-  src/storage/memtable.c src/storage/wal.c src/storage/bloom.c ^
-  src/storage/sstable.c src/storage/lsm.c src/storage/compaction.c ^
+With [Zig](https://ziglang.org/download/) installed, this one command in `cmd` builds the server:
+
+```bat
+mkdir bin
+zig cc -O2 -o bin/ndb.exe ^
+  src/util/crc32.c src/util/buffer.c src/util/logger.c src/util/metrics.c src/util/json.c ^
+  src/storage/memtable.c src/storage/wal.c src/storage/bloom.c src/storage/sstable.c ^
+  src/storage/lsm.c src/storage/compaction.c src/storage/blob.c ^
   src/sql/parser.c src/sql/executor.c src/server/server.c src/main.c ^
   -I./include -I./src -lws2_32
 ```
 
-Verify:
-```powershell
-.\bin\ndb.exe --help
+With MinGW it's `mingw32-make`. If Git for Windows is on your `PATH`, use `mingw32-make SHELL=cmd.exe`, because make would pick Git's shell otherwise.
+
+## Start the server
+
+```sh
+./bin/ndb -d ./data -p 5555
 ```
 
----
-
-## 2. Start Server
-
-```powershell
-.\bin\ndb.exe -d ./data -p 5555
+```text
+2026-12-29 00:16:35 INFO  [main.c:221] Starting server on port 5555 with 4 workers
+2026-12-29 00:16:35 INFO  [server.c:1030] Server listening on port 5555 (multi-threaded)
 ```
 
-Output:
-```
-=== Ndb-C Database Server ===
-Data directory: ./data
-Listening on port 5555
-Ready for connections...
-```
+The data folder is created if it doesn't exist. Ctrl+C stops the server and saves what's in memory.
 
----
-
-## 3. First Commands
-
-### Node.js Client
-
-```javascript
-const net = require('net');
-
-const client = new net.Socket();
-client.connect(5555, 'localhost', () => {
-    // PUT request
-    const payload = JSON.stringify({ key: 'hello', value: 'world' });
-    const header = Buffer.alloc(5);
-    header[0] = 3; // MSG_PUT
-    header.writeUInt32BE(payload.length, 1);
-    client.write(Buffer.concat([header, Buffer.from(payload)]));
-});
-
-client.on('data', (data) => {
-    console.log('Response:', data.slice(5).toString());
-    client.destroy();
-});
-```
-
-### Python Client
+## Store and read a value
 
 ```python
-import socket, struct, json
+import json, socket, struct
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', 5555))
+db = socket.create_connection(("localhost", 5555))
 
-# PUT request
-payload = json.dumps({'key': 'hello', 'value': 'world'}).encode()
-header = struct.pack('>BI', 3, len(payload))  # MSG_PUT = 3
-sock.send(header + payload)
+def request(kind, text):
+    data = text.encode()
+    db.sendall(struct.pack(">BI", kind, len(data)) + data)
+    reply = db.makefile("rb")
+    _, length = struct.unpack(">BI", reply.read(5))
+    return json.loads(reply.read(length))
 
-# Response
-resp = sock.recv(1024)
-print('Response:', resp[5:].decode())
-sock.close()
+print(request(3, json.dumps({"key": "hello", "value": "world"})))   # PUT
+print(request(4, json.dumps({"key": "hello"})))                     # GET
 ```
 
----
-
-## 4. Command Line Options
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `-d <path>` | `./data` | Data directory |
-| `-p <port>` | `5555` | TCP port |
-| `-h` | — | Show help |
-
----
-
-## Troubleshooting
-
-### "Connection refused"
-Server not running. Start it first:
-```powershell
-.\bin\ndb.exe
+```text
+{'status': 'ok'}
+{'status': 'ok', 'value': 'world'}
 ```
 
-### "Address already in use"
-Port 5555 occupied:
-```powershell
-# Use different port
-.\bin\ndb.exe -p 6666
+There are fuller Python and Node.js clients in the [protocol reference](03-api-reference.md#clients).
 
-# Or find/kill existing process
-netstat -ano | findstr :5555
-taskkill /PID <pid> /F
+## Without the server
+
+`-c` opens a prompt on a data folder. Stop the server first: only one process can use a folder at a time, and nDB doesn't check.
+
+```console
+$ ./bin/ndb -c -d ./data
+ndb> GET 'hello'
+Results (1 row):
+1. world
 ```
 
-### "Permission denied"
-Create data directory first:
-```powershell
-mkdir data
-.\bin\ndb.exe -d ./data
-```
+## When it doesn't work
 
----
+**Connection refused.** The server isn't running, or it's on another port.
 
-## Next Steps
+**Failed to bind to port 5555.** Something else is using the port. Pick another with `-p 6666`, or find the other program with `lsof -i :5555` (`netstat -ano | findstr :5555` on Windows).
 
-- [API Reference](03-api-reference.md) — Message types and protocol
-- [Configuration](04-configuration.md) — Durability modes and tuning
-- [Benchmarking](06-benchmarking.md) — Performance testing
+**Failed to create LSM engine.** nDB can't write to the data folder. Check who owns it, or point `-d` somewhere else.
