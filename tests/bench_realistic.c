@@ -35,9 +35,10 @@
 // ============================================================================
 
 #define BENCH_DATA_DIR "./bench_data"
-#define KEY_SIZE 16
+#define KEY_SIZE 17               // 16 characters and the terminator
 #define VALUE_SIZE 100
-#define SAMPLE_INTERVAL_MS 10000  // 10 seconds between samples
+#define MAX_SAMPLE_INTERVAL_MS 10000
+#define SAMPLES_PER_RUN 6
 
 typedef struct {
     int duration_seconds;      // Total test duration
@@ -180,6 +181,9 @@ static void bench_sustained_throughput(BenchConfig* config) {
     SimpleHistogram hist;
     hist_init(&hist);
     
+    uint64_t sample_interval = (uint64_t)config->duration_seconds * 1000 / SAMPLES_PER_RUN;
+    if (sample_interval > MAX_SAMPLE_INTERVAL_MS) sample_interval = MAX_SAMPLE_INTERVAL_MS;
+    
     uint64_t start_time = get_time_ms();
     uint64_t last_sample_time = start_time;
     uint64_t ops_since_sample = 0;
@@ -226,7 +230,7 @@ static void bench_sustained_throughput(BenchConfig* config) {
         ops_since_sample++;
         
         // Sample every interval
-        if (now - last_sample_time >= SAMPLE_INTERVAL_MS) {
+        if (now - last_sample_time >= sample_interval) {
             double ops_sec = (double)ops_since_sample * 1000.0 / (now - last_sample_time);
             double p50 = hist_percentile(&hist, 50);
             double p95 = hist_percentile(&hist, 95);
@@ -327,8 +331,6 @@ static void bench_p99_under_load(BenchConfig* config) {
     
     start = get_time_ms();
     int sustained_ops = warmup_ops;
-    double worst_p99 = 0;
-    double worst_p999 = 0;
     
     while (get_time_ms() - start < (uint64_t)config->duration_seconds * 1000) {
         uint64_t op_start = get_time_us();
@@ -427,14 +429,11 @@ static void bench_crash_recovery(int num_keys) {
             }
         }
         
-        // Final flush
-        lsm_flush(lsm);
-        
         uint64_t write_time = get_time_ms() - start;
         printf("  Write time: %llu ms\n", (unsigned long long)write_time);
         
-        // Simulate crash by destroying without proper cleanup
-        // (In real crash, we'd kill the process)
+        // Close without a flush, so the newest writes are only in the log.
+        // tests/test_crash_consistency.c kills a real process.
         lsm_destroy(lsm);
     }
     
@@ -461,13 +460,13 @@ static void bench_crash_recovery(int num_keys) {
             return;
         }
         
-        // Verify by reading first key
+        // Verify by reading the last key, which has to come from the log
         char key[KEY_SIZE];
-        generate_key(key, 0);
+        generate_key(key, num_keys - 1);
         void* val = NULL;
         size_t val_len = 0;
         lsm_get(lsm, key, strlen(key), &val, &val_len);
-        int first_key_found = (val != NULL);
+        int last_key_found = (val != NULL);
         if (val) free(val);
         
         const char* rating = recovery_time < 500 ? "EXCELLENT" : 
@@ -475,7 +474,7 @@ static void bench_crash_recovery(int num_keys) {
         
         printf("  ────────────────────────────────────\n");
         printf("  Recovery time: %llu ms (%s)\n", (unsigned long long)recovery_time, rating);
-        printf("  First key found: %s\n", first_key_found ? "YES" : "NO");
+        printf("  Last key found: %s\n", last_key_found ? "YES" : "NO");
         
         lsm_destroy(lsm);
     }

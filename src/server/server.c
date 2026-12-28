@@ -9,6 +9,7 @@
 #include "sql.h"
 #include "util.h"
 #include "blob.h"
+#include "platform.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <netinet/tcp.h>
 #endif
 
 // Default configuration
@@ -36,27 +39,27 @@
 #define REQUEST_TIMEOUT_MS 50
 
 // Global admission control semaphore
-static volatile LONG g_in_flight = 0;
-static volatile LONG g_rejected = 0;
-static volatile LONG g_total = 0;
+static AtomicCounter g_in_flight = 0;
+static AtomicCounter g_rejected = 0;
+static AtomicCounter g_total = 0;
 
 // Global server metrics
 static ServerMetrics g_metrics;
 static bool g_metrics_initialized = false;
 
 static bool try_acquire_slot(void) {
-    LONG current = InterlockedIncrement(&g_in_flight);
-    InterlockedIncrement(&g_total);
+    long current = atomic_counter_inc(&g_in_flight);
+    atomic_counter_inc(&g_total);
     if (current > MAX_IN_FLIGHT) {
-        InterlockedDecrement(&g_in_flight);
-        InterlockedIncrement(&g_rejected);
+        atomic_counter_dec(&g_in_flight);
+        atomic_counter_inc(&g_rejected);
         return false;  // Reject - overloaded
     }
     return true;
 }
 
 static void release_slot(void) {
-    InterlockedDecrement(&g_in_flight);
+    atomic_counter_dec(&g_in_flight);
 }
 
 // --- Protocol Helpers ---
@@ -77,6 +80,78 @@ int protocol_read_header(const char* buffer, MessageType* type, uint32_t* length
               ((uint32_t)(uint8_t)buffer[3] << 8) |
               (uint32_t)(uint8_t)buffer[4];
     return 5;
+}
+
+// --- Socket Helpers ---
+
+static void close_socket(socket_t sock) {
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+}
+
+// Wake up any thread blocked on the socket
+static void shutdown_socket(socket_t sock) {
+#ifdef _WIN32
+    shutdown(sock, SD_BOTH);
+#else
+    shutdown(sock, SHUT_RDWR);
+#endif
+}
+
+// Replies go out in small pieces. Without this the kernel holds each one back
+// until the client acknowledges the last, which takes 40 ms on Linux.
+static void send_immediately(socket_t sock) {
+    int on = 1;
+    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof(on));
+}
+
+// server_stop can run on another thread or in a signal handler, so the
+// listening socket is always swapped atomically
+static socket_t swap_listen_socket(ServerContext* server, socket_t sock) {
+#ifdef _WIN32
+    return (socket_t)InterlockedExchangePointer((PVOID volatile*)&server->listen_socket, (PVOID)sock);
+#else
+    return __atomic_exchange_n(&server->listen_socket, sock, __ATOMIC_SEQ_CST);
+#endif
+}
+
+// TCP may take or deliver part of a buffer at a time. Both return 0 once all
+// of it went through.
+static int send_all(socket_t sock, const char* data, size_t len) {
+    while (len > 0) {
+        int sent = (int)send(sock, data, len, 0);
+        if (sent <= 0) return -1;
+        data += sent;
+        len -= (size_t)sent;
+    }
+    return 0;
+}
+
+static int recv_all(socket_t sock, char* data, size_t len) {
+    while (len > 0) {
+        int received = (int)recv(sock, data, len, 0);
+        if (received <= 0) return -1;
+        data += received;
+        len -= (size_t)received;
+    }
+    return 0;
+}
+
+// Read the length-prefixed blob ID at the start of a binary request.
+// Returns the bytes it took up, or 0 if it doesn't fit.
+static size_t read_blob_id(const uint8_t* data, size_t len, char id_out[BLOB_MAX_ID_LEN]) {
+    if (len < 4) return 0;
+    
+    uint32_t id_len = ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) |
+                      ((uint32_t)data[2] << 8) | (uint32_t)data[3];
+    if (id_len == 0 || id_len >= BLOB_MAX_ID_LEN || id_len > len - 4) return 0;
+    
+    memcpy(id_out, data + 4, id_len);
+    id_out[id_len] = '\0';
+    return 4 + (size_t)id_len;
 }
 
 // --- Task Queue ---
@@ -183,6 +258,69 @@ static WorkerTask* task_queue_pop(TaskQueue* q) {
     return task;
 }
 
+// --- Replies ---
+
+static Buffer* error_reply(const char* message) {
+    Buffer* reply = buffer_create(128);
+    if (reply) {
+        buffer_append_string(reply, "{\"error\":");
+        buffer_append_json(reply, message, strlen(message));
+        buffer_append_string(reply, "}");
+    }
+    return reply;
+}
+
+static Buffer* value_reply(const void* value, size_t len) {
+    Buffer* reply = buffer_create(len + 64);
+    if (reply) {
+        buffer_append_string(reply, "{\"status\":\"ok\",\"value\":");
+        buffer_append_json(reply, (const char*)value, len);
+        buffer_append_string(reply, "}");
+    }
+    return reply;
+}
+
+// Each row is an array of its values
+static Buffer* query_reply(const ExecResult* result) {
+    Buffer* reply = buffer_create(1024);
+    if (!reply) return NULL;
+    
+    buffer_append_string(reply, "{\"status\":\"ok\",\"rows\":[");
+    for (const ResultRow* row = result->rows; row; row = row->next) {
+        buffer_append_string(reply, row == result->rows ? "[" : ",[");
+        for (int i = 0; i < row->count; i++) {
+            const SQLValue* value = &row->values[i];
+            if (i > 0) buffer_append_string(reply, ",");
+            if (value->type == VAL_STRING) {
+                buffer_append_json(reply, value->str.data, value->str.len);
+            } else {
+                char number[32];
+                snprintf(number, sizeof(number), "%lld", (long long)value->i64);
+                buffer_append_string(reply, number);
+            }
+        }
+        buffer_append_string(reply, "]");
+    }
+    
+    char end[48];
+    snprintf(end, sizeof(end), "],\"affected\":%d}", result->affected_rows);
+    buffer_append_string(reply, end);
+    return reply;
+}
+
+// Sends the reply and frees it
+static void send_reply(ClientConnection* client, MessageType type, Buffer* reply) {
+    static const char no_memory[] = "{\"error\":\"Out of memory\"}";
+    const char* data = reply ? reply->data : no_memory;
+    size_t len = reply ? reply->len : sizeof(no_memory) - 1;
+    
+    char header[5];
+    protocol_write_header(header, reply ? type : MSG_ERROR, (uint32_t)len);
+    send_all(client->socket, header, 5);
+    send_all(client->socket, data, len);
+    buffer_destroy(reply);
+}
+
 // --- Worker Thread ---
 
 static void process_request(LSMEngine* engine, ClientConnection* client,
@@ -198,23 +336,16 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             ParseResult* parse_result = sql_parse(sql);
             
             if (parse_result->error_code != 0) {
-                response_type = MSG_ERROR;
-                response_len = snprintf(response, sizeof(response),
-                                       "{\"error\":\"%s\"}", 
-                                       parse_result->error_msg ? parse_result->error_msg : "Parse error");
+                send_reply(client, MSG_ERROR, error_reply(
+                    parse_result->error_msg ? parse_result->error_msg : "Parse error"));
             } else {
                 ExecResult* exec_result = sql_execute(engine, parse_result->stmt);
                 
                 if (exec_result->status != 0) {
-                    response_type = MSG_ERROR;
-                    response_len = snprintf(response, sizeof(response),
-                                           "{\"error\":\"%s\"}",
-                                           exec_result->error_msg ? exec_result->error_msg : "Execution error");
+                    send_reply(client, MSG_ERROR, error_reply(
+                        exec_result->error_msg ? exec_result->error_msg : "Execution error"));
                 } else {
-                    // Build JSON response
-                    response_len = snprintf(response, sizeof(response),
-                                           "{\"status\":\"ok\",\"rows\":%d,\"affected\":%d}",
-                                           exec_result->row_count, exec_result->affected_rows);
+                    send_reply(client, MSG_OK, query_reply(exec_result));
                 }
                 
                 sql_exec_result_free(exec_result);
@@ -222,137 +353,91 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             
             sql_parse_result_free(parse_result);
             free(sql);
-            break;
+            return;  // Already sent response
         }
         
         case MSG_PUT: {
-            // Parse JSON: {"key":"...", "value":"..."}
-            // Simple parsing for demo
-            const char* key_start = strstr(data, "\"key\":\"");
-            const char* val_start = strstr(data, "\"value\":\"");
+            // JSON format: {"key":"...","value":"..."}
+            size_t key_len = 0, value_len = 0;
+            char* key = json_get_string(data, len, "key", &key_len);
+            char* value = json_get_string(data, len, "value", &value_len);
             
-            if (key_start && val_start) {
-                key_start += 7;
-                val_start += 9;
+            if (key && value) {
+                uint64_t op_start = get_time_us();
+                int rc = lsm_put(engine, key, key_len, value, value_len);
+                histogram_record(&g_metrics.put_latency, get_time_us() - op_start);
+                atomic_u64_inc(&g_metrics.total_puts);
                 
-                const char* key_end = strchr(key_start, '"');
-                const char* val_end = strchr(val_start, '"');
-                
-                if (key_end && val_end) {
-                    size_t key_len_parsed = key_end - key_start;
-                    size_t val_len = val_end - val_start;
-                    
-                    char* key = str_ndup(key_start, key_len_parsed);
-                    char* value = str_ndup(val_start, val_len);
-                    
-                    uint64_t op_start = get_time_us();
-                    int rc = lsm_put(engine, key, key_len_parsed, value, val_len);
-                    uint64_t op_elapsed = get_time_us() - op_start;
-                    
-                    // Record latency
-                    histogram_record(&g_metrics.put_latency, op_elapsed);
-                    g_metrics.total_puts++;
-                    
-                    if (rc == 0) {
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"status\":\"ok\"}");
-                    } else {
-                        response_type = MSG_ERROR;
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"error\":\"Put failed\"}");
-                    }
-                    
-                    free(key);
-                    free(value);
+                if (rc == 0) {
+                    response_len = snprintf(response, sizeof(response), "{\"status\":\"ok\"}");
                 } else {
                     response_type = MSG_ERROR;
-                    response_len = snprintf(response, sizeof(response),
-                                           "{\"error\":\"Invalid JSON\"}");
+                    response_len = snprintf(response, sizeof(response), "{\"error\":\"Put failed\"}");
                 }
             } else {
                 response_type = MSG_ERROR;
                 response_len = snprintf(response, sizeof(response),
-                                       "{\"error\":\"Missing key or value\"}");
+                                       "{\"error\":\"Expected a JSON object with a key and a value, both strings\"}");
             }
+            
+            free(key);
+            free(value);
             break;
         }
         
         case MSG_GET: {
-            // Parse JSON: {"key":"..."}
-            const char* key_start = strstr(data, "\"key\":\"");
-            
-            if (key_start) {
-                key_start += 7;
-                const char* key_end = strchr(key_start, '"');
-                
-                if (key_end) {
-                    size_t key_len_parsed = key_end - key_start;
-                    char* key = str_ndup(key_start, key_len_parsed);
-                    
-                    void* value = NULL;
-                    size_t value_len = 0;
-                    
-                    uint64_t op_start = get_time_us();
-                    int rc = lsm_get(engine, key, key_len_parsed, &value, &value_len);
-                    uint64_t op_elapsed = get_time_us() - op_start;
-                    
-                    // Record latency and hit/miss
-                    histogram_record(&g_metrics.get_latency, op_elapsed);
-                    g_metrics.total_gets++;
-                    
-                    if (rc == 0 && value) {
-                        g_metrics.get_hits++;
-                        // Escape value for JSON
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"status\":\"ok\",\"value\":\"%.*s\"}",
-                                               (int)value_len, (char*)value);
-                        free(value);
-                    } else {
-                        g_metrics.get_misses++;
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"status\":\"not_found\"}");
-                    }
-                    
-                    free(key);
-                }
-            } else {
+            // JSON format: {"key":"..."}
+            size_t key_len = 0;
+            char* key = json_get_string(data, len, "key", &key_len);
+            if (!key) {
                 response_type = MSG_ERROR;
                 response_len = snprintf(response, sizeof(response),
-                                       "{\"error\":\"Missing key\"}");
+                                       "{\"error\":\"Expected a JSON object with a key, as a string\"}");
+                break;
             }
+            
+            void* value = NULL;
+            size_t value_len = 0;
+            uint64_t op_start = get_time_us();
+            int rc = lsm_get(engine, key, key_len, &value, &value_len);
+            histogram_record(&g_metrics.get_latency, get_time_us() - op_start);
+            atomic_u64_inc(&g_metrics.total_gets);
+            free(key);
+            
+            if (rc == 0 && value) {
+                atomic_u64_inc(&g_metrics.get_hits);
+                send_reply(client, MSG_OK, value_reply(value, value_len));
+                free(value);
+                return;  // Already sent response
+            }
+            
+            atomic_u64_inc(&g_metrics.get_misses);
+            response_len = snprintf(response, sizeof(response), "{\"status\":\"not_found\"}");
             break;
         }
         
         case MSG_DELETE: {
-            const char* key_start = strstr(data, "\"key\":\"");
+            // JSON format: {"key":"..."}
+            size_t key_len = 0;
+            char* key = json_get_string(data, len, "key", &key_len);
+            if (!key) {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response),
+                                       "{\"error\":\"Expected a JSON object with a key, as a string\"}");
+                break;
+            }
             
-            if (key_start) {
-                key_start += 7;
-                const char* key_end = strchr(key_start, '"');
-                
-                if (key_end) {
-                    size_t key_len_parsed = key_end - key_start;
-                    char* key = str_ndup(key_start, key_len_parsed);
-                    
-                    uint64_t op_start = get_time_us();
-                    int rc = lsm_delete(engine, key, key_len_parsed);
-                    uint64_t op_elapsed = get_time_us() - op_start;
-                    
-                    // Record latency
-                    histogram_record(&g_metrics.delete_latency, op_elapsed);
-                    g_metrics.total_deletes++;
-                    
-                    if (rc == 0) {
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"status\":\"ok\"}");
-                    } else {
-                        response_type = MSG_ERROR;
-                        response_len = snprintf(response, sizeof(response),
-                                               "{\"error\":\"Delete failed\"}");
-                    }
-                    
-                    free(key);
-                }
+            uint64_t op_start = get_time_us();
+            int rc = lsm_delete(engine, key, key_len);
+            histogram_record(&g_metrics.delete_latency, get_time_us() - op_start);
+            atomic_u64_inc(&g_metrics.total_deletes);
+            free(key);
+            
+            if (rc == 0) {
+                response_len = snprintf(response, sizeof(response), "{\"status\":\"ok\"}");
+            } else {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Delete failed\"}");
             }
             break;
         }
@@ -385,24 +470,23 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             }
             
             const uint8_t* p = (const uint8_t*)data;
+            const uint8_t* end = p + len;
             
             // Parse blob_id
-            uint32_t blob_id_len = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
-            p += 4;
-            if (blob_id_len > BLOB_MAX_ID_LEN || (size_t)(p - (const uint8_t*)data) + blob_id_len > len) {
+            char blob_id[BLOB_MAX_ID_LEN];
+            size_t id_size = read_blob_id(p, len, blob_id);
+            p += id_size;
+            
+            // Parse content_type. total_size and chunk_index (12 bytes) come after it.
+            size_t ct_len = id_size > 0 && end - p >= 2 ? (size_t)((p[0] << 8) | p[1]) : 0;
+            if (id_size == 0 || (size_t)(end - p) < 2 + ct_len + 12) {
                 response_type = MSG_ERROR;
-                response_len = snprintf(response, sizeof(response), "{\"error\":\"Invalid blob ID\"}");
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Invalid blob put request\"}");
                 break;
             }
-            char blob_id[BLOB_MAX_ID_LEN] = {0};
-            memcpy(blob_id, p, blob_id_len);
-            p += blob_id_len;
-            
-            // Parse content_type
-            uint16_t ct_len = (p[0] << 8) | p[1];
             p += 2;
             char content_type[BLOB_MAX_CONTENT_TYPE_LEN] = {0};
-            if (ct_len > 0 && ct_len < BLOB_MAX_CONTENT_TYPE_LEN) {
+            if (ct_len < BLOB_MAX_CONTENT_TYPE_LEN) {
                 memcpy(content_type, p, ct_len);
             }
             p += ct_len;
@@ -442,14 +526,14 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             }
             
             const uint8_t* p = (const uint8_t*)data;
-            uint32_t blob_id_len = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
-            p += 4;
-            
-            char blob_id[BLOB_MAX_ID_LEN] = {0};
-            if (blob_id_len < BLOB_MAX_ID_LEN) {
-                memcpy(blob_id, p, blob_id_len);
+            char blob_id[BLOB_MAX_ID_LEN];
+            size_t id_size = read_blob_id(p, len, blob_id);
+            if (id_size == 0 || len - id_size < 4) {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Invalid blob get request\"}");
+                break;
             }
-            p += blob_id_len;
+            p += id_size;
             
             uint32_t chunk_index = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
             
@@ -461,8 +545,8 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
                 // Send binary chunk response
                 char header[5];
                 protocol_write_header(header, MSG_BLOB_GET, (uint32_t)chunk_len);
-                send(client->socket, header, 5, 0);
-                send(client->socket, (const char*)chunk_data, (int)chunk_len, 0);
+                send_all(client->socket, header, 5);
+                send_all(client->socket, (const char*)chunk_data, chunk_len);
                 free(chunk_data);
                 return;  // Already sent response
             } else {
@@ -474,77 +558,46 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
         
         case MSG_BLOB_DELETE: {
             // JSON format: {"blob_id":"..."}
-            const char* id_start = strstr(data, "\"blob_id\":\"");
-            if (id_start) {
-                id_start += 11;
-                const char* id_end = strchr(id_start, '"');
-                if (id_end) {
-                    char blob_id[BLOB_MAX_ID_LEN] = {0};
-                    size_t id_len = id_end - id_start;
-                    if (id_len < BLOB_MAX_ID_LEN) {
-                        strncpy(blob_id, id_start, id_len);
-                    }
-                    
-                    int rc = blob_delete(engine, blob_id);
-                    if (rc == 0) {
-                        response_len = snprintf(response, sizeof(response), "{\"status\":\"deleted\"}");
-                    } else {
-                        response_type = MSG_ERROR;
-                        response_len = snprintf(response, sizeof(response), "{\"error\":\"Blob not found\"}");
-                    }
-                }
-            } else {
+            char* blob_id = json_get_string(data, len, "blob_id", NULL);
+            if (!blob_id) {
                 response_type = MSG_ERROR;
                 response_len = snprintf(response, sizeof(response), "{\"error\":\"Missing blob_id\"}");
+            } else if (blob_delete(engine, blob_id) == 0) {
+                response_len = snprintf(response, sizeof(response), "{\"status\":\"deleted\"}");
+            } else {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Blob not found\"}");
             }
+            free(blob_id);
             break;
         }
         
         case MSG_BLOB_INFO: {
             // JSON format: {"blob_id":"..."}
-            const char* id_start = strstr(data, "\"blob_id\":\"");
-            if (id_start) {
-                id_start += 11;
-                const char* id_end = strchr(id_start, '"');
-                if (id_end) {
-                    char blob_id[BLOB_MAX_ID_LEN] = {0};
-                    size_t id_len = id_end - id_start;
-                    if (id_len < BLOB_MAX_ID_LEN) {
-                        strncpy(blob_id, id_start, id_len);
-                    }
-                    
-                    BlobMetadata meta;
-                    int rc = blob_get_info(engine, blob_id, &meta);
-                    if (rc == 0) {
-                        response_len = snprintf(response, sizeof(response),
-                            "{\"blob_id\":\"%s\",\"content_type\":\"%s\","
-                            "\"total_size\":%llu,\"chunk_count\":%u}",
-                            meta.blob_id, meta.content_type,
-                            (unsigned long long)meta.total_size, meta.chunk_count);
-                    } else {
-                        response_type = MSG_ERROR;
-                        response_len = snprintf(response, sizeof(response), "{\"error\":\"Blob not found\"}");
-                    }
-                }
+            char* blob_id = json_get_string(data, len, "blob_id", NULL);
+            BlobMetadata meta;
+            if (!blob_id) {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Missing blob_id\"}");
+            } else if (blob_get_info(engine, blob_id, &meta) == 0) {
+                send_reply(client, MSG_OK, blob_metadata_to_json(&meta));
+                free(blob_id);
+                return;  // Already sent response
+            } else {
+                response_type = MSG_ERROR;
+                response_len = snprintf(response, sizeof(response), "{\"error\":\"Blob not found\"}");
             }
+            free(blob_id);
             break;
         }
         
         case MSG_BLOB_STREAM: {
             // Binary format: [blob_id_len:4][blob_id]
-            if (len < 4) {
+            char blob_id[BLOB_MAX_ID_LEN];
+            if (read_blob_id((const uint8_t*)data, len, blob_id) == 0) {
                 response_type = MSG_ERROR;
                 response_len = snprintf(response, sizeof(response), "{\"error\":\"Invalid stream request\"}");
                 break;
-            }
-            
-            const uint8_t* p = (const uint8_t*)data;
-            uint32_t blob_id_len = (p[0] << 24) | (p[1] << 16) | (p[2] << 8) | p[3];
-            p += 4;
-            
-            char blob_id[BLOB_MAX_ID_LEN] = {0};
-            if (blob_id_len < BLOB_MAX_ID_LEN) {
-                memcpy(blob_id, p, blob_id_len);
             }
             
             // Get metadata first
@@ -578,8 +631,8 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             
             char proto_header[5];
             protocol_write_header(proto_header, MSG_BLOB_STREAM, (uint32_t)header_len);
-            send(client->socket, proto_header, 5, 0);
-            send(client->socket, header_packet, (int)header_len, 0);
+            send_all(client->socket, proto_header, 5);
+            send_all(client->socket, header_packet, header_len);
             
             // Stream each chunk
             for (uint32_t i = 0; i < meta.chunk_count; i++) {
@@ -595,9 +648,9 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
                     };
                     
                     protocol_write_header(proto_header, MSG_BLOB_STREAM, (uint32_t)packet_len);
-                    send(client->socket, proto_header, 5, 0);
-                    send(client->socket, (const char*)index_bytes, 4, 0);
-                    send(client->socket, (const char*)chunk_data, (int)chunk_len, 0);
+                    send_all(client->socket, proto_header, 5);
+                    send_all(client->socket, (const char*)index_bytes, 4);
+                    send_all(client->socket, (const char*)chunk_data, chunk_len);
                     
                     free(chunk_data);  // Free immediately after sending
                 }
@@ -605,7 +658,7 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
             
             // Send end-of-stream marker
             protocol_write_header(proto_header, MSG_OK, 0);
-            send(client->socket, proto_header, 5, 0);
+            send_all(client->socket, proto_header, 5);
             return;  // Already sent full response
         }
             
@@ -618,8 +671,8 @@ static void process_request(LSMEngine* engine, ClientConnection* client,
     // Send response
     char header[5];
     protocol_write_header(header, response_type, (uint32_t)response_len);
-    send(client->socket, header, 5, 0);
-    send(client->socket, response, (int)response_len, 0);
+    send_all(client->socket, header, 5);
+    send_all(client->socket, response, response_len);
 }
 
 #ifdef _WIN32
@@ -681,9 +734,11 @@ void worker_pool_destroy(WorkerPool* pool) {
     if (!pool) return;
     
     // Signal shutdown
-    pool->queue->shutdown = true;
-    
 #ifdef _WIN32
+    EnterCriticalSection(&pool->queue->lock);
+    pool->queue->shutdown = true;
+    LeaveCriticalSection(&pool->queue->lock);
+    
     // Wake all workers
     for (int i = 0; i < pool->thread_count; i++) {
         WakeAllConditionVariable(&pool->queue->not_empty);
@@ -696,6 +751,9 @@ void worker_pool_destroy(WorkerPool* pool) {
         CloseHandle(pool->threads[i]);
     }
 #else
+    pthread_mutex_lock(&pool->queue->lock);
+    pool->queue->shutdown = true;
+    pthread_mutex_unlock(&pool->queue->lock);
     pthread_cond_broadcast(&pool->queue->not_empty);
     
     for (int i = 0; i < pool->thread_count; i++) {
@@ -722,12 +780,29 @@ ServerContext* server_create(ServerOptions* opts, void* engine) {
     
     server->engine = engine;
     server->port = opts ? opts->port : DEFAULT_PORT;
+    server->listen_socket = INVALID_SOCK;
+    server->running = 1;
+    
+    server->bind_address.s_addr = INADDR_ANY;
+    if (opts && opts->bind_address && strcmp(opts->bind_address, "0.0.0.0") != 0) {
+        server->bind_address.s_addr = inet_addr(opts->bind_address);
+        if (server->bind_address.s_addr == INADDR_NONE) {
+            LOG_ERROR("Invalid bind address: %s", opts->bind_address);
+            free(server);
+            return NULL;
+        }
+    }
     
     int worker_count = opts ? opts->worker_threads : DEFAULT_WORKERS;
     if (worker_count <= 0) worker_count = DEFAULT_WORKERS;
     
     int max_clients = opts ? opts->max_clients : DEFAULT_MAX_CLIENTS;
     if (max_clients <= 0) max_clients = DEFAULT_MAX_CLIENTS;
+    
+    if (!g_metrics_initialized) {
+        metrics_init(&g_metrics);
+        g_metrics_initialized = true;
+    }
     
 #ifdef _WIN32
     // Initialize Winsock
@@ -740,6 +815,9 @@ ServerContext* server_create(ServerOptions* opts, void* engine) {
     InitializeCriticalSection(&server->clients_lock);
 #else
     pthread_mutex_init(&server->clients_lock, NULL);
+    
+    // A client that hangs up early makes send() fail instead of killing the process
+    signal(SIGPIPE, SIG_IGN);
 #endif
     
     // Create worker pool
@@ -758,9 +836,82 @@ ServerContext* server_create(ServerOptions* opts, void* engine) {
 
 // Client handler thread data
 typedef struct {
+    ServerContext* server;
     ClientConnection* client;
     LSMEngine* engine;
 } ClientHandlerData;
+
+// --- Connected clients, so that shutdown can wait for them ---
+
+static void clients_lock(ServerContext* server) {
+#ifdef _WIN32
+    EnterCriticalSection(&server->clients_lock);
+#else
+    pthread_mutex_lock(&server->clients_lock);
+#endif
+}
+
+static void clients_unlock(ServerContext* server) {
+#ifdef _WIN32
+    LeaveCriticalSection(&server->clients_lock);
+#else
+    pthread_mutex_unlock(&server->clients_lock);
+#endif
+}
+
+static int add_client(ServerContext* server, ClientConnection* client) {
+    int result = 0;
+    clients_lock(server);
+    
+    if (server->client_count >= server->client_capacity) {
+        int new_cap = server->client_capacity * 2;
+        ClientConnection** grown = (ClientConnection**)realloc(
+            server->clients, new_cap * sizeof(ClientConnection*));
+        if (grown) {
+            server->clients = grown;
+            server->client_capacity = new_cap;
+        } else {
+            result = -1;
+        }
+    }
+    if (result == 0) {
+        server->clients[server->client_count++] = client;
+    }
+    
+    clients_unlock(server);
+    return result;
+}
+
+// Closes the socket too. That has to happen under the lock, or shutdown could
+// reach a new connection that was given the same number.
+static void remove_client(ServerContext* server, ClientConnection* client) {
+    clients_lock(server);
+    for (int i = 0; i < server->client_count; i++) {
+        if (server->clients[i] == client) {
+            server->clients[i] = server->clients[--server->client_count];
+            break;
+        }
+    }
+    close_socket(client->socket);
+    clients_unlock(server);
+}
+
+static void disconnect_clients(ServerContext* server) {
+    clients_lock(server);
+    for (int i = 0; i < server->client_count; i++) {
+        shutdown_socket(server->clients[i]->socket);
+    }
+    clients_unlock(server);
+    
+    // Each thread finishes its request, then removes itself
+    int remaining;
+    do {
+        clients_lock(server);
+        remaining = server->client_count;
+        clients_unlock(server);
+        if (remaining > 0) sleep_ms(5);
+    } while (remaining > 0);
+}
 
 // Send rejection response when overloaded
 static void send_rejection(ClientConnection* client) {
@@ -768,8 +919,8 @@ static void send_rejection(ClientConnection* client) {
     size_t len = strlen(reject_msg);
     char header[5];
     protocol_write_header(header, MSG_ERROR, (uint32_t)len);
-    send(client->socket, header, 5, 0);
-    send(client->socket, reject_msg, (int)len, 0);
+    send_all(client->socket, header, 5);
+    send_all(client->socket, reject_msg, len);
 }
 
 #ifdef _WIN32
@@ -784,14 +935,10 @@ static void* client_handler_thread(void* arg) {
     while (client->connected) {
         // Read header
         char header[5];
-        int received = recv(client->socket, header, 5, 0);
-        
-        if (received <= 0) {
+        if (recv_all(client->socket, header, 5) != 0) {
             client->connected = false;
             break;
         }
-        
-        if (received < 5) continue;
         
         MessageType type;
         uint32_t length;
@@ -804,21 +951,13 @@ static void* client_handler_thread(void* arg) {
         }
         
         // Read body
-        char* body = (char*)malloc(length + 1);
-        size_t body_received = 0;
-        while (body_received < length) {
-            received = recv(client->socket, body + body_received, 
-                           (int)(length - body_received), 0);
-            if (received <= 0) break;
-            body_received += received;
-        }
-        body[body_received] = '\0';
-        
-        if (body_received < length) {
+        char* body = (char*)malloc((size_t)length + 1);
+        if (!body || recv_all(client->socket, body, length) != 0) {
             free(body);
             client->connected = false;
             break;
         }
+        body[length] = '\0';
         
         // === ADMISSION CONTROL ===
         // Try to acquire a processing slot
@@ -840,11 +979,7 @@ static void* client_handler_thread(void* arg) {
     
     // Cleanup
     LOG_DEBUG("Client disconnected");
-#ifdef _WIN32
-    closesocket(client->socket);
-#else
-    close(client->socket);
-#endif
+    remove_client(data->server, client);
     free(client->read_buffer);
     free(client);
     free(data);
@@ -860,57 +995,56 @@ int server_start(ServerContext* server) {
     if (!server) return -1;
     
     // Create socket
-    server->listen_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (server->listen_socket == INVALID_SOCK) {
+    socket_t listen_socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_socket == INVALID_SOCK) {
         LOG_ERROR("Failed to create socket");
         return -1;
     }
     
     // Set socket options
     int opt = 1;
-    setsockopt(server->listen_socket, SOL_SOCKET, SO_REUSEADDR, 
+    setsockopt(listen_socket, SOL_SOCKET, SO_REUSEADDR, 
                (const char*)&opt, sizeof(opt));
     
     // Bind
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr = server->bind_address;
     addr.sin_port = htons(server->port);
     
-    if (bind(server->listen_socket, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+    if (bind(listen_socket, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         LOG_ERROR("Failed to bind to port %d", server->port);
-#ifdef _WIN32
-        closesocket(server->listen_socket);
-#else
-        close(server->listen_socket);
-#endif
+        close_socket(listen_socket);
         return -1;
     }
     
     // Listen
-    if (listen(server->listen_socket, SOMAXCONN) < 0) {
+    if (listen(listen_socket, SOMAXCONN) < 0) {
         LOG_ERROR("Failed to listen");
+        close_socket(listen_socket);
         return -1;
     }
     
-    server->running = true;
+    swap_listen_socket(server, listen_socket);
     LOG_INFO("Server listening on port %d (multi-threaded)", server->port);
     
     // Accept loop - spawn thread per client
-    while (server->running) {
+    while (atomic_counter_get(&server->running)) {
         struct sockaddr_in client_addr;
         socklen_t addr_len = sizeof(client_addr);
         
-        socket_t client_socket = accept(server->listen_socket,
+        socket_t client_socket = accept(listen_socket,
                                         (struct sockaddr*)&client_addr, &addr_len);
         
         if (client_socket == INVALID_SOCK) {
-            if (server->running) {
+            if (atomic_counter_get(&server->running)) {
                 LOG_ERROR("Accept failed");
+                sleep_ms(10);
             }
             continue;
         }
+        send_immediately(client_socket);
         
         LOG_DEBUG("Client connected from %s:%d",
                  inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
@@ -925,21 +1059,38 @@ int server_start(ServerContext* server) {
         
         // Create thread data
         ClientHandlerData* handler_data = (ClientHandlerData*)malloc(sizeof(ClientHandlerData));
+        handler_data->server = server;
         handler_data->client = client;
         handler_data->engine = (LSMEngine*)server->engine;
         
+        if (add_client(server, client) != 0) {
+            LOG_ERROR("Out of memory, dropping a client");
+            close_socket(client_socket);
+            free(client->read_buffer);
+            free(client);
+            free(handler_data);
+            continue;
+        }
+        
         // Spawn client handler thread
+        bool started;
 #ifdef _WIN32
         HANDLE thread = (HANDLE)_beginthreadex(NULL, 0, client_handler_thread, handler_data, 0, NULL);
-        if (thread) CloseHandle(thread); // Detach
+        started = thread != NULL;
+        if (started) CloseHandle(thread); // Detach
 #else
         pthread_t thread;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        pthread_create(&thread, &attr, client_handler_thread, handler_data);
-        pthread_attr_destroy(&attr);
+        started = pthread_create(&thread, NULL, client_handler_thread, handler_data) == 0;
+        if (started) pthread_detach(thread);
 #endif
+        
+        if (!started) {
+            LOG_ERROR("Failed to start a client thread");
+            remove_client(server, client);
+            free(client->read_buffer);
+            free(client);
+            free(handler_data);
+        }
     }
     
     return 0;
@@ -948,25 +1099,25 @@ int server_start(ServerContext* server) {
 void server_stop(ServerContext* server) {
     if (!server) return;
     
-    server->running = false;
+    atomic_counter_set(&server->running, 0);
     
-#ifdef _WIN32
-    closesocket(server->listen_socket);
-#else
-    close(server->listen_socket);
-#endif
+    socket_t sock = swap_listen_socket(server, INVALID_SOCK);
+    if (sock != INVALID_SOCK) {
+        shutdown_socket(sock);
+        close_socket(sock);
+    }
 }
 
 void server_destroy(ServerContext* server) {
     if (!server) return;
     
     server_stop(server);
+    disconnect_clients(server);
     
     if (server->workers) {
         worker_pool_destroy(server->workers);
     }
     
-    // Close all client connections
 #ifdef _WIN32
     DeleteCriticalSection(&server->clients_lock);
     WSACleanup();
@@ -1018,6 +1169,7 @@ ClientConnection* client_connect(const char* host, int port) {
         return NULL;
     }
     
+    send_immediately(client->socket);
     client->connected = true;
     client->read_buffer = (char*)malloc(READ_BUFFER_SIZE);
     client->read_buffer_size = READ_BUFFER_SIZE;
@@ -1045,10 +1197,8 @@ int client_send(ClientConnection* client, MessageType type,
     char header[5];
     protocol_write_header(header, type, (uint32_t)len);
     
-    if (send(client->socket, header, 5, 0) != 5) return -1;
-    if (len > 0 && send(client->socket, data, (int)len, 0) != (int)len) return -1;
-    
-    return 0;
+    if (send_all(client->socket, header, 5) != 0) return -1;
+    return send_all(client->socket, data, len);
 }
 
 int client_receive(ClientConnection* client, MessageType* type_out,
@@ -1056,24 +1206,18 @@ int client_receive(ClientConnection* client, MessageType* type_out,
     if (!client || !client->connected) return -1;
     
     char header[5];
-    int received = recv(client->socket, header, 5, 0);
-    if (received != 5) return -1;
+    if (recv_all(client->socket, header, 5) != 0) return -1;
     
     uint32_t length;
     protocol_read_header(header, type_out, &length);
     
-    *data_out = (char*)malloc(length + 1);
+    *data_out = (char*)malloc((size_t)length + 1);
     if (!*data_out) return -1;
     
-    size_t total = 0;
-    while (total < length) {
-        received = recv(client->socket, *data_out + total, (int)(length - total), 0);
-        if (received <= 0) {
-            free(*data_out);
-            *data_out = NULL;
-            return -1;
-        }
-        total += received;
+    if (recv_all(client->socket, *data_out, length) != 0) {
+        free(*data_out);
+        *data_out = NULL;
+        return -1;
     }
     (*data_out)[length] = '\0';
     *len_out = length;

@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "storage.h"
+#include "util.h"
 
 // Blob configuration
 #define BLOB_CHUNK_SIZE (1 * 1024 * 1024)     // 1MB per chunk
@@ -31,6 +32,9 @@ typedef struct {
     uint64_t created_at;      // Unix timestamp
     uint64_t modified_at;     // Unix timestamp
 } BlobMetadata;
+
+// Metadata as a JSON object. The caller destroys the buffer.
+Buffer* blob_metadata_to_json(const BlobMetadata* meta);
 
 // Blob chunk info (for streaming)
 typedef struct {

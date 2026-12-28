@@ -65,6 +65,13 @@ typedef struct {
     char* error_msg;
 } Parser;
 
+// Keeps the first error, which is the one closest to the mistake
+static void set_error(Parser* p, const char* message) {
+    if (p->error_code) return;
+    p->error_code = 1;
+    p->error_msg = str_dup(message);
+}
+
 // Keyword lookup table
 static struct { const char* kw; SqlTokType type; } keywords[] = {
     {"SELECT", SQLTOK_SELECT},
@@ -150,8 +157,7 @@ static void next_token(Parser* p) {
             if (p->pos + 1 < p->len && p->sql[p->pos + 1] == '=') {
                 p->current.type = SQLTOK_NE; p->pos += 2;
             } else {
-                p->error_code = 1;
-                p->error_msg = str_dup("Unexpected character '!'");
+                set_error(p, "Unexpected character '!'");
             }
             return;
     }
@@ -206,21 +212,69 @@ static void next_token(Parser* p) {
         return;
     }
     
-    p->error_code = 1;
-    p->error_msg = (char*)malloc(64);
-    snprintf(p->error_msg, 64, "Unexpected character '%c' at position %zu", c, p->pos);
+    char message[64];
+    snprintf(message, sizeof(message), "Unexpected character '%c' at position %zu", c, p->pos);
+    set_error(p, message);
     p->pos++;
 }
 
 static bool expect(Parser* p, SqlTokType type) {
     if (p->current.type != type) {
-        p->error_code = 1;
-        p->error_msg = (char*)malloc(128);
-        snprintf(p->error_msg, 128, "Expected token type %d but got %d at position %d",
+        char message[128];
+        snprintf(message, sizeof(message), "Expected token type %d but got %d at position %d",
                  type, p->current.type, p->current.pos);
+        set_error(p, message);
         return false;
     }
     return true;
+}
+
+// Parses "WHERE column operator value". The current token is WHERE.
+static WhereClause* parse_where(Parser* p) {
+    next_token(p);
+    if (p->current.type != SQLTOK_IDENT) {
+        set_error(p, "Expected column name after WHERE");
+        return NULL;
+    }
+    
+    WhereClause* where = (WhereClause*)calloc(1, sizeof(WhereClause));
+    if (!where) return NULL;
+    where->column = p->current.value ? str_dup(p->current.value) : NULL;
+    
+    next_token(p);
+    switch (p->current.type) {
+        case SQLTOK_EQ: where->op = OP_EQ; break;
+        case SQLTOK_NE: where->op = OP_NE; break;
+        case SQLTOK_LT: where->op = OP_LT; break;
+        case SQLTOK_LE: where->op = OP_LE; break;
+        case SQLTOK_GT: where->op = OP_GT; break;
+        case SQLTOK_GE: where->op = OP_GE; break;
+        default:
+            set_error(p, "Expected comparison operator");
+            free(where->column);
+            free(where);
+            return NULL;
+    }
+    
+    next_token(p);
+    if (p->current.type == SQLTOK_STRING) {
+        where->value.type = VAL_STRING;
+        where->value.str.data = p->current.value ? str_dup(p->current.value) : NULL;
+        where->value.str.len = p->current.len;
+    } else if (p->current.type == SQLTOK_NUMBER) {
+        where->value.type = VAL_INTEGER;
+        where->value.i64 = p->current.value ? atoll(p->current.value) : 0;
+    } else if (p->current.type == SQLTOK_NULL) {
+        where->value.type = VAL_NULL;
+    } else {
+        set_error(p, "Expected value in WHERE clause");
+        free(where->column);
+        free(where);
+        return NULL;
+    }
+    
+    next_token(p);
+    return where;
 }
 
 static SQLStatement* parse_put(Parser* p) {
@@ -228,7 +282,8 @@ static SQLStatement* parse_put(Parser* p) {
     stmt->type = STMT_PUT;
     
     next_token(p);
-    if (!expect(p, SQLTOK_STRING) && !expect(p, SQLTOK_IDENT)) {
+    if (p->current.type != SQLTOK_STRING && p->current.type != SQLTOK_IDENT) {
+        set_error(p, "Expected key after PUT");
         free(stmt);
         return NULL;
     }
@@ -237,14 +292,76 @@ static SQLStatement* parse_put(Parser* p) {
     next_token(p);
     if (p->current.type != SQLTOK_STRING && p->current.type != SQLTOK_IDENT && 
         p->current.type != SQLTOK_NUMBER) {
-        p->error_code = 1;
-        p->error_msg = str_dup("Expected value after key");
+        set_error(p, "Expected value after key");
         free(stmt->put.key);
         free(stmt);
         return NULL;
     }
     stmt->put.value = p->current.value ? str_dup(p->current.value) : NULL;
+    next_token(p);
     
+    return stmt;
+}
+
+// Reads one name or value of an INSERT list, then the comma or bracket after it
+static char* parse_list_item(Parser* p, SqlTokType type, SqlTokType after) {
+    next_token(p);
+    bool matches = p->current.type == type ||
+                   (type == SQLTOK_STRING && p->current.type == SQLTOK_NUMBER);
+    if (!matches || !p->current.value) {
+        set_error(p, "Expected INSERT INTO table (key, value) VALUES ('...', '...')");
+        return NULL;
+    }
+    char* item = str_dup(p->current.value);
+    next_token(p);
+    if (!item || !expect(p, after)) {
+        free(item);
+        return NULL;
+    }
+    return item;
+}
+
+// There is one key-value space, so an INSERT is a PUT
+static SQLStatement* parse_insert(Parser* p) {
+    next_token(p);
+    if (!expect(p, SQLTOK_INTO)) return NULL;
+    next_token(p);
+    if (!expect(p, SQLTOK_IDENT)) return NULL;
+    
+    // The column list can be left out, or name key and value in either order
+    bool value_first = false;
+    next_token(p);
+    if (p->current.type == SQLTOK_LPAREN) {
+        char* first = parse_list_item(p, SQLTOK_IDENT, SQLTOK_COMMA);
+        char* second = first ? parse_list_item(p, SQLTOK_IDENT, SQLTOK_RPAREN) : NULL;
+        bool known = false;
+        if (second) {
+            value_first = str_casecmp(first, "value") == 0 && str_casecmp(second, "key") == 0;
+            known = value_first || (str_casecmp(first, "key") == 0 && str_casecmp(second, "value") == 0);
+            if (!known) set_error(p, "The only columns are key and value");
+        }
+        free(first);
+        free(second);
+        if (!known) return NULL;
+        next_token(p);
+    }
+    
+    if (!expect(p, SQLTOK_VALUES)) return NULL;
+    next_token(p);
+    if (!expect(p, SQLTOK_LPAREN)) return NULL;
+    char* first = parse_list_item(p, SQLTOK_STRING, SQLTOK_COMMA);
+    char* second = first ? parse_list_item(p, SQLTOK_STRING, SQLTOK_RPAREN) : NULL;
+    SQLStatement* stmt = second ? (SQLStatement*)calloc(1, sizeof(SQLStatement)) : NULL;
+    if (!stmt) {
+        free(first);
+        free(second);
+        return NULL;
+    }
+    
+    stmt->type = STMT_PUT;
+    stmt->put.key = value_first ? second : first;
+    stmt->put.value = value_first ? first : second;
+    next_token(p);
     return stmt;
 }
 
@@ -254,12 +371,12 @@ static SQLStatement* parse_get(Parser* p) {
     
     next_token(p);
     if (p->current.type != SQLTOK_STRING && p->current.type != SQLTOK_IDENT) {
-        p->error_code = 1;
-        p->error_msg = str_dup("Expected key after GET");
+        set_error(p, "Expected key after GET");
         free(stmt);
         return NULL;
     }
     stmt->get.key = p->current.value ? str_dup(p->current.value) : NULL;
+    next_token(p);
     
     return stmt;
 }
@@ -274,6 +391,7 @@ static SQLStatement* parse_delete(Parser* p) {
         stmt->type = STMT_DELETE;
         stmt->delete_stmt.table = p->current.value ? str_dup(p->current.value) : NULL;
         stmt->delete_stmt.where = NULL;
+        next_token(p);
         return stmt;
     }
     
@@ -286,15 +404,20 @@ static SQLStatement* parse_delete(Parser* p) {
         stmt->delete_stmt.table = p->current.value ? str_dup(p->current.value) : NULL;
         
         next_token(p);
-        if (p->current.type == SQLTOK_WHERE) {
-            // TODO: Parse WHERE clause
+        if (p->current.type != SQLTOK_WHERE) {
+            set_error(p, "DELETE FROM needs WHERE key = '...'");
+        } else {
+            stmt->delete_stmt.where = parse_where(p);
+        }
+        if (!stmt->delete_stmt.where) {
+            sql_stmt_free(stmt);
+            return NULL;
         }
         
         return stmt;
     }
     
-    p->error_code = 1;
-    p->error_msg = str_dup("Expected key or FROM after DELETE");
+    set_error(p, "Expected key or FROM after DELETE");
     free(stmt);
     return NULL;
 }
@@ -347,49 +470,10 @@ static SQLStatement* parse_select(Parser* p) {
     next_token(p);
     
     if (p->current.type == SQLTOK_WHERE) {
-        next_token(p);
-        if (p->current.type == SQLTOK_IDENT) {
-            WhereClause* where = (WhereClause*)calloc(1, sizeof(WhereClause));
-            where->column = p->current.value ? str_dup(p->current.value) : NULL;
-            
-            next_token(p);
-            switch (p->current.type) {
-                case SQLTOK_EQ: where->op = OP_EQ; break;
-                case SQLTOK_NE: where->op = OP_NE; break;
-                case SQLTOK_LT: where->op = OP_LT; break;
-                case SQLTOK_LE: where->op = OP_LE; break;
-                case SQLTOK_GT: where->op = OP_GT; break;
-                case SQLTOK_GE: where->op = OP_GE; break;
-                default:
-                    free(where->column);
-                    free(where);
-                    p->error_code = 1;
-                    p->error_msg = str_dup("Expected comparison operator");
-                    sql_stmt_free(stmt);
-                    return NULL;
-            }
-            
-            next_token(p);
-            if (p->current.type == SQLTOK_STRING) {
-                where->value.type = VAL_STRING;
-                where->value.str.data = p->current.value ? str_dup(p->current.value) : NULL;
-                where->value.str.len = p->current.len;
-            } else if (p->current.type == SQLTOK_NUMBER) {
-                where->value.type = VAL_INTEGER;
-                where->value.i64 = p->current.value ? atoll(p->current.value) : 0;
-            } else if (p->current.type == SQLTOK_NULL) {
-                where->value.type = VAL_NULL;
-            } else {
-                free(where->column);
-                free(where);
-                p->error_code = 1;
-                p->error_msg = str_dup("Expected value in WHERE clause");
-                sql_stmt_free(stmt);
-                return NULL;
-            }
-            
-            stmt->select.where = where;
-            next_token(p);
+        stmt->select.where = parse_where(p);
+        if (!stmt->select.where) {
+            sql_stmt_free(stmt);
+            return NULL;
         }
     }
     
@@ -466,6 +550,9 @@ ParseResult* sql_parse(const char* sql) {
         case SQLTOK_GET:
             stmt = parse_get(&p);
             break;
+        case SQLTOK_INSERT:
+            stmt = parse_insert(&p);
+            break;
         case SQLTOK_DELETE:
             stmt = parse_delete(&p);
             break;
@@ -475,14 +562,25 @@ ParseResult* sql_parse(const char* sql) {
         case SQLTOK_COMPACT:
             stmt = (SQLStatement*)calloc(1, sizeof(SQLStatement));
             stmt->type = STMT_COMPACT;
+            next_token(&p);
             break;
         case SQLTOK_STATS:
             stmt = (SQLStatement*)calloc(1, sizeof(SQLStatement));
             stmt->type = STMT_STATS;
+            next_token(&p);
             break;
         default:
-            p.error_code = 1;
-            p.error_msg = str_dup("Unknown command");
+            set_error(&p, "Unknown command");
+    }
+    
+    // Ignoring the rest would run something other than what was asked for
+    if (p.current.type == SQLTOK_SEMICOLON) next_token(&p);
+    if (stmt && p.current.type != SQLTOK_EOF) {
+        set_error(&p, "Unexpected text after the statement");
+    }
+    if (p.error_code) {
+        sql_stmt_free(stmt);
+        stmt = NULL;
     }
     
     result->stmt = stmt;

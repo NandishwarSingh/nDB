@@ -24,6 +24,8 @@ typedef int socket_t;
 #define INVALID_SOCK -1
 #endif
 
+#include "platform.h"
+
 // Protocol constants
 #define NDB_PROTOCOL_VERSION 1
 #define NDB_DEFAULT_PORT 5555
@@ -108,7 +110,8 @@ typedef struct {
 typedef struct {
     socket_t listen_socket;
     int port;
-    bool running;
+    struct in_addr bind_address;
+    AtomicCounter running;
     
     // Worker pool
     WorkerPool* workers;
@@ -132,8 +135,8 @@ typedef struct {
 typedef struct {
     int port;
     int worker_threads;
-    int max_clients;
-    const char* bind_address;
+    int max_clients;            // Room made for clients up front, not a limit
+    const char* bind_address;   // IPv4 address, or NULL for every interface
 } ServerOptions;
 
 // Server API

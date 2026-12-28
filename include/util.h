@@ -50,6 +50,16 @@ int buffer_append_string(Buffer* buf, const char* str);
 void buffer_clear(Buffer* buf);
 char* buffer_detach(Buffer* buf, size_t* len_out);
 
+// --- JSON ---
+
+// Get a string field of a JSON object, with its escapes decoded. The result is
+// null-terminated and the caller frees it. NULL if the field is missing, isn't
+// a string, or the JSON before it is broken.
+char* json_get_string(const char* json, size_t len, const char* field, size_t* len_out);
+
+// Append text as a JSON string, with quotes around it and escapes where needed
+int buffer_append_json(Buffer* buf, const char* text, size_t len);
+
 // --- Logger ---
 
 typedef enum {
@@ -133,6 +143,9 @@ char* file_read_all(const char* path, size_t* size_out);
 
 // Write buffer to file
 int file_write_all(const char* path, const void* data, size_t size);
+
+// Flush a file's buffered data and wait until it is on disk
+int file_sync(FILE* file);
 
 // Ensure directory exists (creates if needed)
 int ensure_directory(const char* path);

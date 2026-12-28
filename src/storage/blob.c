@@ -53,23 +53,38 @@ static void blob_chunk_tmp_path(char* buffer, size_t buf_size,
              blob_dir, blob_id, chunk_index);
 }
 
-// Serialize metadata to JSON
-static char* metadata_to_json(const BlobMetadata* meta, size_t* out_len) {
-    char* json = (char*)malloc(512);
+// A blob ID becomes part of a file name, so it can't hold a path
+static bool is_file_name(const char* blob_id) {
+    return *blob_id && !strpbrk(blob_id, "/\\:");
+}
+
+Buffer* blob_metadata_to_json(const BlobMetadata* meta) {
+    Buffer* json = buffer_create(512);
     if (!json) return NULL;
     
-    int len = snprintf(json, 512,
-        "{\"blob_id\":\"%s\",\"content_type\":\"%s\","
-        "\"total_size\":%llu,\"chunk_count\":%u,"
+    char numbers[192];
+    snprintf(numbers, sizeof(numbers),
+        ",\"total_size\":%llu,\"chunk_count\":%u,"
         "\"created_at\":%llu,\"modified_at\":%llu}",
-        meta->blob_id, meta->content_type,
         (unsigned long long)meta->total_size,
         meta->chunk_count,
         (unsigned long long)meta->created_at,
         (unsigned long long)meta->modified_at);
     
-    if (out_len) *out_len = (size_t)len;
+    if (buffer_append_string(json, "{\"blob_id\":") != 0 ||
+        buffer_append_json(json, meta->blob_id, strlen(meta->blob_id)) != 0 ||
+        buffer_append_string(json, ",\"content_type\":") != 0 ||
+        buffer_append_json(json, meta->content_type, strlen(meta->content_type)) != 0 ||
+        buffer_append_string(json, numbers) != 0) {
+        buffer_destroy(json);
+        return NULL;
+    }
     return json;
+}
+
+static uint64_t json_number(const char* json, const char* name) {
+    const char* p = strstr(json, name);
+    return p ? strtoull(p + strlen(name), NULL, 10) : 0;
 }
 
 // Parse JSON to metadata
@@ -78,59 +93,26 @@ static int json_to_metadata(const char* json, size_t len, BlobMetadata* meta) {
     
     memset(meta, 0, sizeof(BlobMetadata));
     
-    // Parse blob_id
-    const char* p = strstr(json, "\"blob_id\":\"");
-    if (p) {
-        p += 11;
-        const char* end = strchr(p, '"');
-        if (end) {
-            size_t id_len = end - p;
-            if (id_len >= BLOB_MAX_ID_LEN) id_len = BLOB_MAX_ID_LEN - 1;
-            strncpy(meta->blob_id, p, id_len);
-        }
+    // Stored values have no terminator, and the number search needs one
+    char* text = str_ndup(json, len);
+    char* blob_id = json_get_string(json, len, "blob_id", NULL);
+    char* content_type = json_get_string(json, len, "content_type", NULL);
+    int result = -1;
+    
+    if (text && blob_id && content_type) {
+        str_copy(meta->blob_id, blob_id, BLOB_MAX_ID_LEN);
+        str_copy(meta->content_type, content_type, BLOB_MAX_CONTENT_TYPE_LEN);
+        meta->total_size = json_number(text, "\"total_size\":");
+        meta->chunk_count = (uint32_t)json_number(text, "\"chunk_count\":");
+        meta->created_at = json_number(text, "\"created_at\":");
+        meta->modified_at = json_number(text, "\"modified_at\":");
+        result = 0;
     }
     
-    // Parse content_type
-    p = strstr(json, "\"content_type\":\"");
-    if (p) {
-        p += 16;
-        const char* end = strchr(p, '"');
-        if (end) {
-            size_t ct_len = end - p;
-            if (ct_len >= BLOB_MAX_CONTENT_TYPE_LEN) ct_len = BLOB_MAX_CONTENT_TYPE_LEN - 1;
-            strncpy(meta->content_type, p, ct_len);
-        }
-    }
-    
-    // Parse total_size
-    p = strstr(json, "\"total_size\":");
-    if (p) {
-        p += 13;
-        meta->total_size = strtoull(p, NULL, 10);
-    }
-    
-    // Parse chunk_count
-    p = strstr(json, "\"chunk_count\":");
-    if (p) {
-        p += 14;
-        meta->chunk_count = (uint32_t)strtoul(p, NULL, 10);
-    }
-    
-    // Parse created_at
-    p = strstr(json, "\"created_at\":");
-    if (p) {
-        p += 13;
-        meta->created_at = strtoull(p, NULL, 10);
-    }
-    
-    // Parse modified_at
-    p = strstr(json, "\"modified_at\":");
-    if (p) {
-        p += 14;
-        meta->modified_at = strtoull(p, NULL, 10);
-    }
-    
-    return 0;
+    free(text);
+    free(blob_id);
+    free(content_type);
+    return result;
 }
 
 // Write data to file atomically (two-phase: tmp -> rename)
@@ -301,6 +283,10 @@ int blob_store_put_chunk(BlobStore* store, const char* blob_id,
                          const char* content_type, uint64_t total_size,
                          uint32_t chunk_index, const void* chunk_data, size_t chunk_len) {
     if (!store || !blob_id || !chunk_data) return -1;
+    if (!is_file_name(blob_id)) {
+        LOG_ERROR("Invalid blob ID: %s", blob_id);
+        return -1;
+    }
     
     // Build file paths
     char final_path[512], tmp_path[512];
@@ -323,14 +309,13 @@ int blob_store_put_chunk(BlobStore* store, const char* blob_id,
         meta.created_at = (uint64_t)time(NULL);
         meta.modified_at = meta.created_at;
         
-        size_t json_len;
-        char* json = metadata_to_json(&meta, &json_len);
+        Buffer* json = blob_metadata_to_json(&meta);
         if (!json) return -1;
         
         char key[BLOB_MAX_ID_LEN + 32];
         blob_make_key(key, sizeof(key), blob_id, -1);
-        result = lsm_put(store->lsm, key, strlen(key), json, json_len);
-        free(json);
+        result = lsm_put(store->lsm, key, strlen(key), json->data, json->len);
+        buffer_destroy(json);
         
         if (result != 0) return -1;
     }
@@ -342,7 +327,7 @@ int blob_store_put_chunk(BlobStore* store, const char* blob_id,
 
 int blob_store_get_chunk(BlobStore* store, const char* blob_id,
                          uint32_t chunk_index, void** data_out, size_t* len_out) {
-    if (!store || !blob_id || !data_out) return -1;
+    if (!store || !blob_id || !data_out || !is_file_name(blob_id)) return -1;
     
     char path[512];
     blob_chunk_path(path, sizeof(path), store->blob_dir, blob_id, chunk_index);
@@ -375,7 +360,7 @@ int blob_store_get_info(BlobStore* store, const char* blob_id, BlobMetadata* met
 }
 
 int blob_store_delete(BlobStore* store, const char* blob_id) {
-    if (!store || !blob_id) return -1;
+    if (!store || !blob_id || !is_file_name(blob_id)) return -1;
     
     // Get metadata to know chunk count
     BlobMetadata meta;
@@ -459,13 +444,12 @@ int blob_put_chunk(LSMEngine* lsm, const char* blob_id,
         meta.created_at = (uint64_t)time(NULL);
         meta.modified_at = meta.created_at;
         
-        size_t json_len;
-        char* json = metadata_to_json(&meta, &json_len);
+        Buffer* json = blob_metadata_to_json(&meta);
         if (!json) return -1;
         
         blob_make_key(key, sizeof(key), blob_id, -1);
-        result = lsm_put(lsm, key, strlen(key), json, json_len);
-        free(json);
+        result = lsm_put(lsm, key, strlen(key), json->data, json->len);
+        buffer_destroy(json);
         
         if (result != 0) return -1;
     }

@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+// The tests are asserts, so keep them in optimized builds
+#undef NDEBUG
 #include <assert.h>
 
 #ifdef _WIN32
@@ -373,6 +375,19 @@ static void test_edge_cases_file(BlobStore* store) {
     blob_store_delete(store, "file_special_123");
 }
 
+// IDs become file names, so one with a path in it could write anywhere
+static void test_ids_with_paths(BlobStore* store) {
+    printf("\nTest: IDs with paths\n");
+    static const char* const ids[] = { "../escaped", "a/b", "a\\b", "c:x", "" };
+    for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
+        void* data = NULL;
+        size_t len = 0;
+        TEST_ASSERT(blob_store_put_chunk(store, ids[i], "text/plain", 5, 0, "hello", 5) != 0, "Refused to store");
+        TEST_ASSERT(blob_store_get_chunk(store, ids[i], 0, &data, &len) != 0, "Refused to read");
+    }
+    TEST_ASSERT(!file_exists(TEST_DATA_DIR "/escaped_0.bin"), "Nothing written outside");
+}
+
 static void test_binary_patterns_file(BlobStore* store) {
     printf("\n[TEST] Binary Pattern Integrity - File Storage\n");
     
@@ -469,6 +484,7 @@ int main(int argc, char* argv[]) {
     test_streaming_file(store);
     test_multiple_blobs_file(store);
     test_edge_cases_file(store);
+    test_ids_with_paths(store);
     test_binary_patterns_file(store);
     
     // Summary

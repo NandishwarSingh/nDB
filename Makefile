@@ -30,10 +30,12 @@ BIN_DIR = bin
 TEST_DIR = tests
 
 # Source files
-UTIL_SRC = $(SRC_DIR)/util/crc32.c $(SRC_DIR)/util/buffer.c $(SRC_DIR)/util/logger.c $(SRC_DIR)/util/metrics.c
+UTIL_SRC = $(SRC_DIR)/util/crc32.c $(SRC_DIR)/util/buffer.c $(SRC_DIR)/util/logger.c $(SRC_DIR)/util/metrics.c \
+           $(SRC_DIR)/util/json.c
 STORAGE_SRC = $(SRC_DIR)/storage/memtable.c $(SRC_DIR)/storage/wal.c \
               $(SRC_DIR)/storage/bloom.c $(SRC_DIR)/storage/sstable.c \
-              $(SRC_DIR)/storage/lsm.c $(SRC_DIR)/storage/compaction.c
+              $(SRC_DIR)/storage/lsm.c $(SRC_DIR)/storage/compaction.c \
+              $(SRC_DIR)/storage/blob.c
 SQL_SRC = $(SRC_DIR)/sql/parser.c $(SRC_DIR)/sql/executor.c
 SERVER_SRC = $(SRC_DIR)/server/server.c
 MAIN_SRC = $(SRC_DIR)/main.c
@@ -48,7 +50,8 @@ else
 endif
 
 # Test source files
-TEST_SRC = $(TEST_DIR)/test_lsm.c $(TEST_DIR)/test_wal.c $(TEST_DIR)/test_sql.c $(TEST_DIR)/test_crash_consistency.c
+TEST_SRC = $(TEST_DIR)/test_lsm.c $(TEST_DIR)/test_wal.c $(TEST_DIR)/test_sql.c $(TEST_DIR)/test_crash_consistency.c \
+           $(TEST_DIR)/test_blob.c $(TEST_DIR)/test_server.c
 
 # Default target
 all: dirs $(BIN_DIR)/$(EXE)
@@ -86,6 +89,12 @@ $(BUILD_DIR)/util/buffer.obj: $(SRC_DIR)/util/buffer.c
 $(BUILD_DIR)/util/logger.obj: $(SRC_DIR)/util/logger.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
+$(BUILD_DIR)/util/metrics.obj: $(SRC_DIR)/util/metrics.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/util/json.obj: $(SRC_DIR)/util/json.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
 $(BUILD_DIR)/storage/memtable.obj: $(SRC_DIR)/storage/memtable.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -99,6 +108,12 @@ $(BUILD_DIR)/storage/sstable.obj: $(SRC_DIR)/storage/sstable.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/storage/lsm.obj: $(SRC_DIR)/storage/lsm.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/storage/compaction.obj: $(SRC_DIR)/storage/compaction.c
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(BUILD_DIR)/storage/blob.obj: $(SRC_DIR)/storage/blob.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/sql/parser.obj: $(SRC_DIR)/sql/parser.c
@@ -120,7 +135,7 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 endif
 
 # Run tests
-test: all test_lsm test_wal test_sql test_crash
+test: all test_lsm test_wal test_sql test_crash test_blob test_server
 	@echo All tests passed!
 
 test_lsm: $(BIN_DIR)/test_lsm
@@ -146,6 +161,26 @@ test_crash: $(BIN_DIR)/test_crash
 	@$(BIN_DIR)/test_crash
 
 $(BIN_DIR)/test_crash: $(TEST_DIR)/test_crash_consistency.c $(filter-out $(BUILD_DIR)/main.o $(BUILD_DIR)/main.obj,$(OBJ))
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_blob: $(BIN_DIR)/test_blob
+	@$(BIN_DIR)/test_blob
+
+$(BIN_DIR)/test_blob: $(TEST_DIR)/test_blob.c $(filter-out $(BUILD_DIR)/main.o $(BUILD_DIR)/main.obj,$(OBJ))
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_server: $(BIN_DIR)/test_server
+	@$(BIN_DIR)/test_server
+
+$(BIN_DIR)/test_server: $(TEST_DIR)/test_server.c $(filter-out $(BUILD_DIR)/main.o $(BUILD_DIR)/main.obj,$(OBJ))
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+# Benchmarks. benchmark and stress_test need a running server on port 5555.
+BENCH = bench_realistic benchmark stress_test
+
+bench: all $(addprefix $(BIN_DIR)/,$(BENCH))
+
+$(addprefix $(BIN_DIR)/,$(BENCH)): $(BIN_DIR)/%: $(TEST_DIR)/%.c $(filter-out $(BUILD_DIR)/main.o $(BUILD_DIR)/main.obj,$(OBJ))
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # Clean build artifacts
@@ -184,8 +219,9 @@ help:
 	@echo   debug    - Build with debug symbols
 	@echo   release  - Build with full optimizations
 	@echo   test     - Run all tests
+	@echo   bench    - Build the benchmarks into $(BIN_DIR)
 	@echo   clean    - Remove build artifacts
 	@echo   install  - Install to /usr/local/bin (Unix only)
 	@echo   help     - Show this help
 
-.PHONY: all dirs test test_lsm test_wal test_sql test_crash clean install debug release help
+.PHONY: all dirs test test_lsm test_wal test_sql test_crash test_blob test_server bench clean install debug release help

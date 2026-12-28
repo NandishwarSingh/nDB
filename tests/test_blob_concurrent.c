@@ -9,14 +9,7 @@
 #include <string.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <winsock2.h>
-#include <windows.h>
-#include <process.h>
-#else
-#include <pthread.h>
-#endif
-
+#include "platform.h"
 #include "blob.h"
 #include "storage.h"
 #include "util.h"
@@ -29,9 +22,9 @@
 #define NUM_READ_THREADS 10
 
 // Thread-safe counters
-static volatile long write_complete = 0;
-static volatile long read_complete = 0;
-static volatile long verify_errors = 0;
+static AtomicCounter write_complete = 0;
+static AtomicCounter read_complete = 0;
+static AtomicCounter verify_errors = 0;
 static BlobStore* g_store = NULL;
 
 // Generate deterministic chunk data
@@ -61,11 +54,7 @@ typedef struct {
 } WorkerArg;
 
 // Write worker thread
-#ifdef _WIN32
-unsigned __stdcall write_worker(void* arg) {
-#else
-void* write_worker(void* arg) {
-#endif
+static THREAD_FUNC write_worker(void* arg) {
     WorkerArg* wa = (WorkerArg*)arg;
     uint8_t* chunk_buffer = (uint8_t*)malloc(BLOB_CHUNK_SIZE);
     
@@ -87,19 +76,19 @@ void* write_worker(void* arg) {
                                           BLOB_SIZE, i, chunk_buffer, chunk_len);
             if (rc != 0) {
                 printf("    ERROR: Write failed blob=%s chunk=%u\n", blob_id, i);
-                InterlockedIncrement(&verify_errors);
+                atomic_counter_inc(&verify_errors);
             }
             bytes_written += chunk_len;
         }
         
-        InterlockedIncrement(&write_complete);
+        atomic_counter_inc(&write_complete);
         printf("    [W] Blob %d/%d complete\n", (int)write_complete, NUM_BLOBS);
         fflush(stdout);
     }
     
     free(chunk_buffer);
     free(wa);
-    return 0;
+    return THREAD_RETURN;
 }
 
 // Streaming verify context
@@ -119,11 +108,7 @@ static int verify_callback(void* ctx, uint32_t chunk_idx, const void* data, size
 }
 
 // Read/verify worker thread
-#ifdef _WIN32
-unsigned __stdcall read_worker(void* arg) {
-#else
-void* read_worker(void* arg) {
-#endif
+static THREAD_FUNC read_worker(void* arg) {
     WorkerArg* wa = (WorkerArg*)arg;
     
     for (int blob_idx = wa->start_idx; blob_idx < wa->end_idx; blob_idx++) {
@@ -135,16 +120,16 @@ void* read_worker(void* arg) {
         
         if (rc != 0 || !ctx.valid) {
             printf("    ERROR: Verify failed blob=%s\n", blob_id);
-            InterlockedIncrement(&verify_errors);
+            atomic_counter_inc(&verify_errors);
         }
         
-        InterlockedIncrement(&read_complete);
+        atomic_counter_inc(&read_complete);
         printf("    [R] Blob %d/%d verified\n", (int)read_complete, NUM_BLOBS);
         fflush(stdout);
     }
     
     free(wa);
-    return 0;
+    return THREAD_RETURN;
 }
 
 int main(int argc, char* argv[]) {
@@ -198,7 +183,7 @@ int main(int argc, char* argv[]) {
     printf("[WRITE] Writing 100 blobs concurrently with %d threads...\n", NUM_WRITE_THREADS);
     fflush(stdout);
     
-    HANDLE write_threads[NUM_WRITE_THREADS];
+    Thread write_threads[NUM_WRITE_THREADS];
     int blobs_per_thread = NUM_BLOBS / NUM_WRITE_THREADS;
     
     uint64_t write_start = get_time_us();
@@ -208,12 +193,14 @@ int main(int argc, char* argv[]) {
         wa->start_idx = t * blobs_per_thread;
         wa->end_idx = (t == NUM_WRITE_THREADS - 1) ? NUM_BLOBS : (t + 1) * blobs_per_thread;
         
-        write_threads[t] = (HANDLE)_beginthreadex(NULL, 0, write_worker, wa, 0, NULL);
+        if (thread_start(&write_threads[t], write_worker, wa) != 0) {
+            printf("ERROR: Failed to start write thread %d\n", t);
+            return 1;
+        }
     }
     
     // Wait for all writes
-    WaitForMultipleObjects(NUM_WRITE_THREADS, write_threads, TRUE, INFINITE);
-    for (int t = 0; t < NUM_WRITE_THREADS; t++) CloseHandle(write_threads[t]);
+    for (int t = 0; t < NUM_WRITE_THREADS; t++) thread_join(write_threads[t]);
     
     uint64_t write_time = get_time_us() - write_start;
     double write_secs = write_time / 1000000.0;
@@ -230,7 +217,7 @@ int main(int argc, char* argv[]) {
     fflush(stdout);
     
     read_complete = 0;
-    HANDLE read_threads[NUM_READ_THREADS];
+    Thread read_threads[NUM_READ_THREADS];
     blobs_per_thread = NUM_BLOBS / NUM_READ_THREADS;
     
     uint64_t read_start = get_time_us();
@@ -240,12 +227,14 @@ int main(int argc, char* argv[]) {
         wa->start_idx = t * blobs_per_thread;
         wa->end_idx = (t == NUM_READ_THREADS - 1) ? NUM_BLOBS : (t + 1) * blobs_per_thread;
         
-        read_threads[t] = (HANDLE)_beginthreadex(NULL, 0, read_worker, wa, 0, NULL);
+        if (thread_start(&read_threads[t], read_worker, wa) != 0) {
+            printf("ERROR: Failed to start read thread %d\n", t);
+            return 1;
+        }
     }
     
     // Wait for all reads
-    WaitForMultipleObjects(NUM_READ_THREADS, read_threads, TRUE, INFINITE);
-    for (int t = 0; t < NUM_READ_THREADS; t++) CloseHandle(read_threads[t]);
+    for (int t = 0; t < NUM_READ_THREADS; t++) thread_join(read_threads[t]);
     
     uint64_t read_time = get_time_us() - read_start;
     double read_secs = read_time / 1000000.0;

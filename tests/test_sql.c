@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+// The tests are asserts, so keep them in optimized builds
+#undef NDEBUG
 #include <assert.h>
 
 #define TEST(name) printf("Running test: %s... ", #name); fflush(stdout)
@@ -159,14 +161,78 @@ static void test_parse_stats(void) {
     PASS();
 }
 
+static void test_parse_insert(void) {
+    TEST(parse_insert);
+    
+    static const char* const statements[] = {
+        "INSERT INTO kv (key, value) VALUES ('k1', 'v1')",
+        "insert into kv (value, key) values ('v1', 'k1');",
+        "INSERT INTO kv VALUES ('k1', 'v1')"
+    };
+    for (size_t i = 0; i < sizeof(statements) / sizeof(statements[0]); i++) {
+        ParseResult* result = sql_parse(statements[i]);
+        assert(result != NULL);
+        assert(result->error_code == 0);
+        assert(result->stmt->type == STMT_PUT);
+        assert(strcmp(result->stmt->put.key, "k1") == 0);
+        assert(strcmp(result->stmt->put.value, "v1") == 0);
+        sql_parse_result_free(result);
+    }
+    PASS();
+}
+
+static void test_parse_delete_where(void) {
+    TEST(parse_delete_where);
+    
+    ParseResult* result = sql_parse("DELETE FROM kv WHERE key = 'k1'");
+    assert(result != NULL);
+    assert(result->error_code == 0);
+    assert(result->stmt->type == STMT_DELETE);
+    assert(result->stmt->delete_stmt.where != NULL);
+    assert(strcmp(result->stmt->delete_stmt.where->value.str.data, "k1") == 0);
+    
+    sql_parse_result_free(result);
+    PASS();
+}
+
+static void test_parse_unquoted_key(void) {
+    TEST(parse_unquoted_key);
+    
+    ParseResult* result = sql_parse("PUT mykey 42");
+    assert(result != NULL);
+    assert(result->error_code == 0);
+    assert(strcmp(result->stmt->put.key, "mykey") == 0);
+    assert(strcmp(result->stmt->put.value, "42") == 0);
+    
+    sql_parse_result_free(result);
+    PASS();
+}
+
 static void test_parse_error(void) {
     TEST(parse_error);
     
-    ParseResult* result = sql_parse("INVALID SYNTAX HERE");
-    assert(result != NULL);
-    assert(result->error_code != 0);
-    
-    sql_parse_result_free(result);
+    static const char* const statements[] = {
+        "INVALID SYNTAX HERE",
+        "",
+        "PUT 'only a key'",
+        "DELETE FROM kv",
+        "DELETE FROM kv WHERE",
+        "DELETE FROM kv WHERE key = 'a' OR key = 'b'",
+        "SELECT * FROM kv WHERE key = 'a' AND key = 'b'",
+        "SELECT * FROM kv WHERE key LIKE 'a%'",
+        "INSERT INTO kv (key, value) VALUES ('a')",
+        "INSERT INTO kv (id, name) VALUES ('a', 'b')",
+        "GET 'a' 'b'",
+        "GET 'a' #"
+    };
+    for (size_t i = 0; i < sizeof(statements) / sizeof(statements[0]); i++) {
+        ParseResult* result = sql_parse(statements[i]);
+        assert(result != NULL);
+        assert(result->error_code != 0);
+        assert(result->error_msg != NULL);
+        assert(result->stmt == NULL);
+        sql_parse_result_free(result);
+    }
     PASS();
 }
 
@@ -202,6 +268,9 @@ int main(void) {
     test_parse_put();
     test_parse_get();
     test_parse_delete();
+    test_parse_insert();
+    test_parse_delete_where();
+    test_parse_unquoted_key();
     test_parse_select_star();
     test_parse_select_columns();
     test_parse_select_where();

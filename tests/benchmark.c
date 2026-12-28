@@ -30,6 +30,7 @@ typedef SOCKET socket_t;
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -37,6 +38,8 @@ typedef int socket_t;
 #define INVALID_SOCK -1
 #define closesocket close
 #endif
+
+#include "platform.h"
 
 // ============ Configuration ============
 #define HOST "127.0.0.1"
@@ -50,12 +53,8 @@ static const int VALUE_SIZES[] = {64, 256, 1024, 4096, 16384};
 #define MSG_DELETE 5
 
 // ============ Timing ============
-static LARGE_INTEGER g_freq;
-
 static double get_time_us(void) {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart * 1000000.0 / g_freq.QuadPart;
+    return monotonic_us();
 }
 
 // ============ Statistics ============
@@ -129,7 +128,11 @@ static socket_t connect_to_server(void) {
     int flag = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
     
+#ifdef _WIN32
     DWORD timeout = 10000;
+#else
+    struct timeval timeout = { 10, 0 };
+#endif
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
     
@@ -420,7 +423,7 @@ typedef struct {
     int failed;
 } ThreadArgs;
 
-static unsigned __stdcall worker_thread(void* arg) {
+static THREAD_FUNC worker_thread(void* arg) {
     ThreadArgs* args = (ThreadArgs*)arg;
     char key[64];
     
@@ -446,7 +449,7 @@ static unsigned __stdcall worker_thread(void* arg) {
     double end = get_time_us();
     args->duration_sec = (end - start) / 1000000.0;
     
-    return 0;
+    return THREAD_RETURN;
 }
 
 static void bench_multithreaded(int num_threads, int ops_per_thread, int value_size, int read_pct) {
@@ -454,7 +457,8 @@ static void bench_multithreaded(int num_threads, int ops_per_thread, int value_s
     printf("║  MULTI-THREADED BENCHMARK: %d threads x %d ops                ║\n", num_threads, ops_per_thread);
     printf("╚════════════════════════════════════════════════════════════════╝\n");
     
-    HANDLE* threads = (HANDLE*)malloc(num_threads * sizeof(HANDLE));
+    Thread* threads = (Thread*)malloc(num_threads * sizeof(Thread));
+    bool* started = (bool*)calloc(num_threads, sizeof(bool));
     ThreadArgs* args = (ThreadArgs*)malloc(num_threads * sizeof(ThreadArgs));
     
     // Create connections and threads
@@ -472,19 +476,22 @@ static void bench_multithreaded(int num_threads, int ops_per_thread, int value_s
             continue;
         }
         
-        threads[i] = (HANDLE)_beginthreadex(NULL, 0, worker_thread, &args[i], 0, NULL);
+        started[i] = thread_start(&threads[i], worker_thread, &args[i]) == 0;
     }
     
     // Wait for all threads
-    WaitForMultipleObjects(num_threads, threads, TRUE, INFINITE);
+    for (int i = 0; i < num_threads; i++) {
+        if (started[i]) thread_join(threads[i]);
+    }
     
     // Aggregate results
     int total_success = 0, total_failed = 0;
     double max_duration = 0;
     
     for (int i = 0; i < num_threads; i++) {
-        CloseHandle(threads[i]);
+        if (args[i].sock == INVALID_SOCK) continue;
         closesocket(args[i].sock);
+        if (!started[i]) continue;
         
         total_success += args[i].success;
         total_failed += args[i].failed;
@@ -506,6 +513,7 @@ static void bench_multithreaded(int num_threads, int ops_per_thread, int value_s
     printf("└────────────────────────────────────────────────────────────────┘\n");
     
     free(threads);
+    free(started);
     free(args);
 }
 
@@ -541,13 +549,14 @@ int main(void) {
     printf("╚══════════════════════════════════════════════════════════════════╝\n");
     
     // Initialize
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         printf("WSAStartup failed\n");
         return 1;
     }
+#endif
     
-    QueryPerformanceFrequency(&g_freq);
     srand((unsigned)time(NULL));
     
     // Connect
@@ -617,6 +626,8 @@ int main(void) {
     
     printf("\nBenchmark complete!\n");
     
+#ifdef _WIN32
     WSACleanup();
+#endif
     return 0;
 }

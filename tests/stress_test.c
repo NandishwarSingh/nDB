@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -22,6 +23,7 @@ typedef SOCKET socket_t;
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -29,6 +31,8 @@ typedef int socket_t;
 #define INVALID_SOCK -1
 #define closesocket close
 #endif
+
+#include "platform.h"
 
 // Configuration
 #define HOST "127.0.0.1"
@@ -40,30 +44,25 @@ typedef int socket_t;
 #define MSG_PUT 3
 #define MSG_GET 4
 
-// Latency storage
+// Latency storage, enough for every request of the biggest round
+#define MAX_LATENCIES (MAX_THREADS * REQUESTS_PER_ROUND)
 static double* g_latencies = NULL;
-static volatile LONG g_latency_count = 0;
-static CRITICAL_SECTION g_latency_lock;
+static AtomicCounter g_latency_count = 0;
 
 // Counters
-static volatile LONG g_success = 0;
-static volatile LONG g_failed = 0;
-static volatile LONG g_done = 0;
-
-static LARGE_INTEGER g_freq;
+static AtomicCounter g_success = 0;
+static AtomicCounter g_failed = 0;
+static AtomicCounter g_done = 0;
 
 static double get_time_ms(void) {
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return (double)now.QuadPart * 1000.0 / g_freq.QuadPart;
+    return monotonic_us() / 1000.0;
 }
 
 static void add_latency(double lat) {
-    EnterCriticalSection(&g_latency_lock);
-    if (g_latency_count < 1000000) {
-        g_latencies[g_latency_count++] = lat;
+    long slot = atomic_counter_inc(&g_latency_count) - 1;
+    if (slot < MAX_LATENCIES) {
+        g_latencies[slot] = lat;
     }
-    LeaveCriticalSection(&g_latency_lock);
 }
 
 static int cmp_double(const void* a, const void* b) {
@@ -92,7 +91,11 @@ static socket_t connect_to_server(void) {
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (char*)&flag, sizeof(flag));
     
     // Set timeout
+#ifdef _WIN32
     DWORD timeout = 5000;
+#else
+    struct timeval timeout = { 5, 0 };
+#endif
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout));
     
@@ -123,7 +126,7 @@ static bool do_request(socket_t sock, bool is_put, int id) {
     if (is_put) {
         len = snprintf(payload, sizeof(payload), 
                       "{\"key\":\"k%d\",\"value\":\"v%lld\"}", 
-                      id, (long long)GetTickCount64());
+                      id, (long long)get_time_ms());
     } else {
         len = snprintf(payload, sizeof(payload), "{\"key\":\"k%d\"}", id);
     }
@@ -167,7 +170,7 @@ typedef struct {
     int requests;
 } WorkerArgs;
 
-static unsigned __stdcall worker_thread(void* arg) {
+static THREAD_FUNC worker_thread(void* arg) {
     WorkerArgs* args = (WorkerArgs*)arg;
     
     for (int i = 0; i < args->requests; i++) {
@@ -179,16 +182,16 @@ static unsigned __stdcall worker_thread(void* arg) {
         double elapsed = get_time_ms() - start;
         
         if (ok) {
-            InterlockedIncrement(&g_success);
+            atomic_counter_inc(&g_success);
             add_latency(elapsed);
         } else {
-            InterlockedIncrement(&g_failed);
+            atomic_counter_inc(&g_failed);
         }
-        InterlockedIncrement(&g_done);
+        atomic_counter_inc(&g_done);
     }
     
     free(args);
-    return 0;
+    return THREAD_RETURN;
 }
 
 static void run_round(int num_threads, int reqs_per_thread) {
@@ -200,7 +203,7 @@ static void run_round(int num_threads, int reqs_per_thread) {
     
     // Create connections
     socket_t* sockets = (socket_t*)malloc(num_threads * sizeof(socket_t));
-    HANDLE* threads = (HANDLE*)malloc(num_threads * sizeof(HANDLE));
+    Thread* threads = (Thread*)malloc(num_threads * sizeof(Thread));
     int connected = 0;
     
     for (int i = 0; i < num_threads; i++) {
@@ -226,25 +229,21 @@ static void run_round(int num_threads, int reqs_per_thread) {
         args->sock = sockets[i];
         args->requests = reqs_per_thread;
         
-        threads[started] = (HANDLE)_beginthreadex(NULL, 0, worker_thread, args, 0, NULL);
+        if (thread_start(&threads[started], worker_thread, args) != 0) {
+            free(args);
+            continue;
+        }
         started++;
     }
     
     // Wait for completion
-    int total_reqs = started * reqs_per_thread;
-    while (g_done < total_reqs) {
-        Sleep(50);
+    for (int i = 0; i < started; i++) {
+        thread_join(threads[i]);
     }
     
     double elapsed = get_time_ms() - start;
     
-    // Wait for all threads
-    WaitForMultipleObjects(started, threads, TRUE, 5000);
-    
     // Cleanup
-    for (int i = 0; i < started; i++) {
-        CloseHandle(threads[i]);
-    }
     for (int i = 0; i < num_threads; i++) {
         if (sockets[i] != INVALID_SOCK) closesocket(sockets[i]);
     }
@@ -272,16 +271,16 @@ int main(void) {
     printf("Ramping up until server CRASHES\n\n");
     
     // Initialize
+#ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         printf("WSAStartup failed\n");
         return 1;
     }
+#endif
     
-    QueryPerformanceFrequency(&g_freq);
-    InitializeCriticalSection(&g_latency_lock);
-    g_latencies = (double*)malloc(1000000 * sizeof(double));
-    srand((unsigned)GetTickCount());
+    g_latencies = (double*)malloc(MAX_LATENCIES * sizeof(double));
+    srand((unsigned)time(NULL));
     
     // Check server
     if (!is_server_alive()) {
@@ -338,12 +337,13 @@ int main(void) {
         }
         
         round++;
-        Sleep(500);  // Brief pause between rounds
+        sleep_ms(500);  // Brief pause between rounds
     }
     
     free(g_latencies);
-    DeleteCriticalSection(&g_latency_lock);
+#ifdef _WIN32
     WSACleanup();
+#endif
     
     return 0;
 }

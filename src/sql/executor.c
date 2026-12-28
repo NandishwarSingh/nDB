@@ -72,6 +72,11 @@ static ExecResult* exec_get(LSMEngine* engine, GetStmt* stmt) {
     return result;
 }
 
+static bool is_key_condition(const WhereClause* where) {
+    return where->column && str_casecmp(where->column, "key") == 0 &&
+           where->value.type == VAL_STRING && where->value.str.data;
+}
+
 // Execute a DELETE statement
 static ExecResult* exec_delete(LSMEngine* engine, DeleteStmt* stmt) {
     ExecResult* result = (ExecResult*)calloc(1, sizeof(ExecResult));
@@ -83,8 +88,17 @@ static ExecResult* exec_delete(LSMEngine* engine, DeleteStmt* stmt) {
         return result;
     }
     
-    // For simple key delete
-    int rc = lsm_delete(engine, stmt->table, strlen(stmt->table));
+    // DELETE FROM table WHERE key = '...', or DELETE key
+    const char* key = stmt->table;
+    if (stmt->where) {
+        if (!is_key_condition(stmt->where) || stmt->where->op != OP_EQ) {
+            result->status = -1;
+            result->error_msg = str_dup("DELETE only supports WHERE key = '...'");
+            return result;
+        }
+        key = stmt->where->value.str.data;
+    }
+    int rc = lsm_delete(engine, key, strlen(key));
     
     if (rc != 0) {
         result->status = rc;
@@ -121,12 +135,13 @@ static ExecResult* exec_stats(LSMEngine* engine) {
     row->values = (SQLValue*)calloc(6, sizeof(SQLValue));
     row->count = 6;
     
-    row->values[0] = sql_value_int((int64_t)engine->keys_written);
-    row->values[1] = sql_value_int((int64_t)engine->keys_deleted);
-    row->values[2] = sql_value_int((int64_t)engine->bytes_written);
-    row->values[3] = sql_value_int((int64_t)engine->sstable_count);
-    row->values[4] = sql_value_int((int64_t)engine->active_memtable->size_bytes);
-    row->values[5] = sql_value_int((int64_t)engine->current_lsn);
+    LSMStats stats = lsm_get_stats(engine);
+    row->values[0] = sql_value_int((int64_t)stats.keys_written);
+    row->values[1] = sql_value_int((int64_t)stats.keys_deleted);
+    row->values[2] = sql_value_int((int64_t)stats.bytes_written);
+    row->values[3] = sql_value_int((int64_t)stats.sstable_count);
+    row->values[4] = sql_value_int((int64_t)stats.memtable_bytes);
+    row->values[5] = sql_value_int((int64_t)stats.current_lsn);
     
     result->rows = row;
     result->row_count = 1;
@@ -139,10 +154,27 @@ static ExecResult* exec_select(LSMEngine* engine, SelectStmt* stmt) {
     ExecResult* result = (ExecResult*)calloc(1, sizeof(ExecResult));
     if (!result) return NULL;
     
-    // For now, just scan the active memtable
-    // In a full implementation, we'd merge with SSTables
+    // Refuse what isn't supported rather than return the wrong rows
+    const char* problem = NULL;
+    if (stmt->where && !is_key_condition(stmt->where)) {
+        problem = "WHERE only works on key, with a quoted value";
+    } else if (stmt->order_by && (stmt->order_desc || str_casecmp(stmt->order_by, "key") != 0)) {
+        problem = "Rows come back in key order, other orders are not supported";
+    }
+    if (problem) {
+        result->status = -1;
+        result->error_msg = str_dup(problem);
+        return result;
+    }
     
-    MemTableIterator* it = memtable_iterator_create(engine->active_memtable);
+    MemTable* snapshot = lsm_snapshot(engine);
+    MemTableIterator* it = memtable_iterator_create(snapshot);
+    if (!it) {
+        memtable_destroy(snapshot);
+        result->status = -1;
+        result->error_msg = str_dup("Out of memory");
+        return result;
+    }
     ResultRow* first_row = NULL;
     ResultRow* last_row = NULL;
     int count = 0;
@@ -166,20 +198,15 @@ static ExecResult* exec_select(LSMEngine* engine, SelectStmt* stmt) {
         if (stmt->where) {
             bool match = false;
             
-            // Check if the key matches (treating key as the "key" column)
-            if (stmt->where->column && str_casecmp(stmt->where->column, "key") == 0) {
-                if (stmt->where->value.type == VAL_STRING) {
-                    int cmp = strcmp(key, stmt->where->value.str.data);
-                    switch (stmt->where->op) {
-                        case OP_EQ: match = (cmp == 0); break;
-                        case OP_NE: match = (cmp != 0); break;
-                        case OP_LT: match = (cmp < 0); break;
-                        case OP_LE: match = (cmp <= 0); break;
-                        case OP_GT: match = (cmp > 0); break;
-                        case OP_GE: match = (cmp >= 0); break;
-                        default: match = false;
-                    }
-                }
+            int cmp = strcmp(key, stmt->where->value.str.data);
+            switch (stmt->where->op) {
+                case OP_EQ: match = (cmp == 0); break;
+                case OP_NE: match = (cmp != 0); break;
+                case OP_LT: match = (cmp < 0); break;
+                case OP_LE: match = (cmp <= 0); break;
+                case OP_GT: match = (cmp > 0); break;
+                case OP_GE: match = (cmp >= 0); break;
+                default: match = false;
             }
             
             if (!match) {
@@ -224,6 +251,7 @@ static ExecResult* exec_select(LSMEngine* engine, SelectStmt* stmt) {
     }
     
     memtable_iterator_destroy(it);
+    memtable_destroy(snapshot);
     
     result->rows = first_row;
     result->row_count = count;

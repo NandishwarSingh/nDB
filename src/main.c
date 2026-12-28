@@ -3,10 +3,10 @@
  * Main Entry Point
  */
 
+#include "server.h"
 #include "ndb.h"
 #include "storage.h"
 #include "sql.h"
-#include "server.h"
 #include "util.h"
 
 #include <stdio.h>
@@ -93,7 +93,7 @@ static void run_cli(LSMEngine* engine) {
             printf("  DELETE <key>        - Delete a key\n");
             printf("  STATS               - Show database statistics\n");
             printf("  COMPACT             - Trigger compaction\n");
-            printf("  SELECT * FROM keys  - List all keys\n");
+            printf("  SELECT * FROM kv    - List keys and values, 1000 unless you add LIMIT\n");
             printf("  quit/exit           - Exit the shell\n\n");
             continue;
         }
@@ -233,9 +233,9 @@ int main(int argc, char** argv) {
     
     // Cleanup
     lsm_destroy(g_engine);
-    logger_destroy(g_logger);
     
     LOG_INFO("Ndb-C shutdown complete");
+    logger_destroy(g_logger);
     return 0;
 }
 
@@ -357,13 +357,13 @@ NdbStats ndb_get_stats(NdbContext* ctx) {
     NdbStats stats = {0};
     if (!ctx) return stats;
     
-    LSMEngine* engine = (LSMEngine*)ctx;
-    stats.keys_written = engine->keys_written;
-    stats.keys_deleted = engine->keys_deleted;
-    stats.bytes_written = engine->bytes_written;
-    stats.sstable_count = engine->sstable_count;
-    stats.memtable_size = engine->active_memtable->size_bytes;
-    stats.lsn = engine->current_lsn;
+    LSMStats engine_stats = lsm_get_stats((LSMEngine*)ctx);
+    stats.keys_written = engine_stats.keys_written;
+    stats.keys_deleted = engine_stats.keys_deleted;
+    stats.bytes_written = engine_stats.bytes_written;
+    stats.sstable_count = engine_stats.sstable_count;
+    stats.memtable_size = engine_stats.memtable_bytes;
+    stats.lsn = engine_stats.current_lsn;
     
     return stats;
 }
