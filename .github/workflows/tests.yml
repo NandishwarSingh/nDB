@@ -1,0 +1,39 @@
+name: tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test
+        if: runner.os != 'Windows'
+        run: make -j4 && make test bench
+      # Git for Windows puts a sh.exe on the PATH, and make would pick it over cmd
+      - name: Build and test (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: mingw32-make SHELL=cmd.exe test bench
+
+  sanitizers:
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: ["address,undefined", thread]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test with the ${{ matrix.sanitizer }} sanitizer
+        env:
+          TSAN_OPTIONS: die_after_fork=0
+        run: make test CFLAGS="-g -O1 -fsanitize=${{ matrix.sanitizer }} -I./include -I./src"
